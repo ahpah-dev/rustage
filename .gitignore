@@ -1,0 +1,8 @@
+/target/
+*.rustage
+!examples/*.rustage
+*.avi
+*.png
+!docs/*.png
+.DS_Store
+Thumbs.db
