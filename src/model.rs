@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
+    io::Write as _,
     ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign},
     path::Path,
 };
@@ -389,6 +390,8 @@ pub struct Slide {
     pub background: Color,
     pub duration: f32,
     #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
     pub elements: Vec<Element>,
 }
 
@@ -399,8 +402,14 @@ impl Slide {
             name: name.into(),
             background,
             duration,
+            notes: String::new(),
             elements: Vec::new(),
         }
+    }
+
+    pub fn with_notes(mut self, notes: impl Into<String>) -> Self {
+        self.notes = notes.into();
+        self
     }
 
     pub fn with_elements(mut self, elements: Vec<Element>) -> Self {
@@ -472,6 +481,7 @@ impl Project {
         let welcome_rule = Transform::new(84.0, 378.0, 240.0, 6.0);
 
         let welcome = Slide::new(1, "Welcome to Rustage", Color::rgb(12, 16, 28), 6.0)
+            .with_notes("Introduce Rustage as one shared document for slides, motion, and play.")
             .with_elements(vec![
                 Element::ellipse(
                     101,
@@ -580,8 +590,9 @@ impl Project {
 
         let moving_cube = Transform::new(120.0, 292.0, 120.0, 120.0);
         let moving_dot = Transform::new(160.0, 500.0, 64.0, 64.0);
-        let motion =
-            Slide::new(2, "Keyframe Motion", Color::rgb(20, 25, 39), 8.0).with_elements(vec![
+        let motion = Slide::new(2, "Keyframe Motion", Color::rgb(20, 25, 39), 8.0)
+            .with_notes("Explain that the earlier keyframe controls each segment's easing.")
+            .with_elements(vec![
                 Element::text(
                     201,
                     "Title",
@@ -656,6 +667,7 @@ impl Project {
             ]);
 
         let platformer = Slide::new(3, "Playable Platformer", Color::rgb(15, 23, 42), 20.0)
+            .with_notes("Press F6 to play. Move with A/D or arrows and jump with Space, W, or Up.")
             .with_elements(vec![
                 Element::text(
                     301,
@@ -796,12 +808,9 @@ impl Project {
         Some(self.locate_time(time))
     }
 
-    /// Returns one greater than the largest slide or element ID.
-    ///
-    /// # Panics
-    ///
-    /// Panics if an existing ID is `u64::MAX`, since no larger ID exists.
-    pub fn next_id(&self) -> u64 {
+    /// Returns one greater than the largest slide or element ID, or `None`
+    /// when `u64::MAX` is already in use and the ID space is exhausted.
+    pub fn next_id(&self) -> Option<u64> {
         let maximum = self.slides.iter().fold(0_u64, |maximum, slide| {
             let slide_max = slide
                 .elements
@@ -809,9 +818,7 @@ impl Project {
                 .fold(slide.id, |current, element| current.max(element.id));
             maximum.max(slide_max)
         });
-        maximum
-            .checked_add(1)
-            .expect("Rustage ID space exhausted: u64::MAX is already in use")
+        maximum.checked_add(1)
     }
 
     /// Validates the complete document, including finite numbers, positive
@@ -912,11 +919,31 @@ impl Project {
         Ok(project)
     }
 
-    /// Validates and saves pretty JSON. A `.rustage` extension is conventional
-    /// but is not forced, which also permits temporary-file round trips.
+    /// Validates and atomically saves pretty JSON. A `.rustage` extension is
+    /// conventional but is not forced. The temporary file is written in the
+    /// destination directory and only replaces the destination after all
+    /// bytes are flushed, so a failed save preserves any previous good file.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ModelError> {
+        let path = path.as_ref();
         let json = self.to_json_pretty()?;
-        fs::write(path, json)?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(json.as_bytes())?;
+        temporary.flush()?;
+        temporary.as_file().sync_all()?;
+        match fs::metadata(path) {
+            Ok(metadata) => temporary
+                .as_file()
+                .set_permissions(metadata.permissions())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        temporary
+            .persist(path)
+            .map_err(|error| ModelError::Io(error.error))?;
         Ok(())
     }
 
@@ -1115,7 +1142,8 @@ mod tests {
                 .any(|element| element.body.is_some_and(|body| body.player))
         );
         assert_eq!(Project::default(), project);
-        assert!(project.next_id() > 330);
+        assert!(project.next_id().is_some_and(|id| id > 330));
+        assert!(project.slides.iter().all(|slide| !slide.notes.is_empty()));
         close(
             project.total_duration(),
             project.slides.iter().map(|slide| slide.duration).sum(),
@@ -1259,13 +1287,46 @@ mod tests {
             Color::WHITE,
             Transform::default(),
         ));
-        assert_eq!(project.next_id(), 21);
+        assert_eq!(project.next_id(), Some(21));
+    }
+
+    #[test]
+    fn next_id_returns_none_when_id_space_is_exhausted() {
+        let mut project = Project::new("IDs", 100, 100, 30);
+        project.slides[0].id = u64::MAX - 1;
+        assert_eq!(project.next_id(), Some(u64::MAX));
+        project.slides[0].id = u64::MAX;
+        assert_eq!(project.next_id(), None);
+
+        project.slides[0].id = 1;
+        project.slides[0].elements.push(Element::rectangle(
+            u64::MAX,
+            "Maximum",
+            Color::WHITE,
+            Transform::default(),
+        ));
+        assert_eq!(project.next_id(), None);
+    }
+
+    #[test]
+    fn speaker_notes_round_trip_and_default_for_legacy_projects() {
+        let mut project = Project::new("Notes", 100, 100, 30);
+        project.slides[0].notes = "Remember to demo the timeline.".into();
+        let json = project.to_json_pretty().unwrap();
+        let loaded = Project::from_json_str(&json).unwrap();
+        assert_eq!(loaded.slides[0].notes, "Remember to demo the timeline.");
+
+        let mut legacy = serde_json::to_value(&project).unwrap();
+        legacy["slides"][0].as_object_mut().unwrap().remove("notes");
+        let loaded = Project::from_json_str(&legacy.to_string()).unwrap();
+        assert_eq!(loaded.slides[0].notes, "");
     }
 
     #[test]
     fn pretty_json_save_load_round_trip_and_load_validation() {
         let project = Project::demo();
         let path = temporary_project_path("round-trip");
+        fs::write(&path, b"previous contents").unwrap();
         project.save(&path).unwrap();
         let json = fs::read_to_string(&path).unwrap();
         assert!(json.ends_with('\n'));
@@ -1296,5 +1357,50 @@ mod tests {
             Err(ModelError::Validation(ValidationError::EmptySlides))
         ));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn failed_save_preserves_existing_file() {
+        let mut project = Project::new("Invalid", 100, 100, 30);
+        project.slides.clear();
+        let path = temporary_project_path("preserve-save");
+        fs::write(&path, b"previous good project").unwrap();
+        assert!(project.save(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous good project");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn persist_failure_preserves_destination_and_cleans_temporary_file() {
+        let project = Project::new("Valid", 100, 100, 30);
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("destination");
+        fs::create_dir(&directory).unwrap();
+        let sentinel = directory.join("sentinel");
+        fs::write(&sentinel, b"keep me").unwrap();
+
+        assert!(matches!(project.save(&directory), Err(ModelError::Io(_))));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let project = Project::new("Permissions", 100, 100, 30);
+        let path = temporary_project_path("permissions");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        project.save(&path).unwrap();
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        fs::remove_file(path).unwrap();
     }
 }

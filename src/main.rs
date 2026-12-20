@@ -22,7 +22,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first().map(String::as_str) else {
-        return launch(None);
+        return launch(None, None);
     };
     match command {
         "-h" | "--help" | "help" => {
@@ -68,6 +68,8 @@ fn run() -> Result<(), String> {
             let input = required_path(&args, 1, "export <PROJECT.rustage> <OUTPUT.avi> [options]")?;
             let output =
                 required_path(&args, 2, "export <PROJECT.rustage> <OUTPUT.avi> [options]")?;
+            rustage::video::validate_export_paths(&input, &output)
+                .map_err(|error| error.to_string())?;
             let project = Project::load(&input).map_err(|error| error.to_string())?;
             let mut options = VideoOptions {
                 width: 640,
@@ -99,19 +101,19 @@ fn run() -> Result<(), String> {
         "open" => {
             let path = required_path(&args, 1, "open <PROJECT.rustage>")?;
             let project = Project::load(&path).map_err(|error| error.to_string())?;
-            launch(Some(project))
+            launch(Some(project), Some(path))
         }
         _ if args.len() == 1 => {
-            let project =
-                Project::load(PathBuf::from(command)).map_err(|error| error.to_string())?;
-            launch(Some(project))
+            let path = PathBuf::from(command);
+            let project = Project::load(&path).map_err(|error| error.to_string())?;
+            launch(Some(project), Some(path))
         }
         _ => Err(format!("Unknown command: {command}\n\n{}", help_text())),
     }
 }
 
-fn launch(project: Option<Project>) -> Result<(), String> {
-    app::run(project).map_err(|error| error.to_string())
+fn launch(project: Option<Project>, source_path: Option<PathBuf>) -> Result<(), String> {
+    app::run(project, source_path).map_err(|error| error.to_string())
 }
 
 fn required_path(args: &[String], index: usize, usage: &str) -> Result<PathBuf, String> {
@@ -165,7 +167,10 @@ Export options:\n\
   --fps <FRAMES>                  Frames per second (default: project fps)\n\
   --quality <1-100>               JPEG quality (default: 80)\n\n\
 Desktop controls:\n\
-  F5: present | F6: play | Esc: leave presentation/play\n\
+  F1: shortcuts/display | Ctrl/Cmd+S/O/N: save/open/new\n\
+  Ctrl/Cmd+Z: undo | Ctrl/Cmd+Shift+Z or Y: redo\n\
+  Ctrl/Cmd+D: duplicate element | Delete/Backspace: delete element\n\
+  F5: present | F6: play | Esc: leave presentation/play or cancel dialog\n\
   Present: Right/Space/Enter: next | Left: previous\n\
   Play: A/D or arrows: move | Space/W/Up: jump | R: reset"
 }

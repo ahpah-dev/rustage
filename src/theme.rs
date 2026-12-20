@@ -23,6 +23,73 @@ pub const WARNING: Color32 = Color32::from_rgb(251, 191, 36);
 pub const DANGER: Color32 = Color32::from_rgb(251, 113, 133);
 pub const CANVAS_BG: Color32 = Color32::from_rgb(6, 9, 14);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accent {
+    Teal,
+    Violet,
+    Amber,
+}
+
+impl Accent {
+    pub const ALL: [Self; 3] = [Self::Teal, Self::Violet, Self::Amber];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Teal => "Teal",
+            Self::Violet => "Violet",
+            Self::Amber => "Amber",
+        }
+    }
+
+    fn colors(self) -> (Color32, Color32, Color32, Color32) {
+        match self {
+            Self::Teal => (ACCENT, ACCENT_HOVER, ACCENT_DIM, SELECTED),
+            Self::Violet => (
+                Color32::from_rgb(167, 139, 250),
+                Color32::from_rgb(196, 181, 253),
+                Color32::from_rgb(76, 58, 120),
+                Color32::from_rgb(56, 44, 86),
+            ),
+            Self::Amber => (
+                Color32::from_rgb(251, 191, 36),
+                Color32::from_rgb(252, 211, 77),
+                Color32::from_rgb(107, 74, 18),
+                Color32::from_rgb(74, 53, 18),
+            ),
+        }
+    }
+}
+
+static ACTIVE_ACCENT: std::sync::RwLock<Accent> = std::sync::RwLock::new(Accent::Teal);
+
+pub fn set_accent(accent: Accent) {
+    *ACTIVE_ACCENT
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = accent;
+}
+
+fn active_accent() -> Accent {
+    *ACTIVE_ACCENT
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn accent() -> Color32 {
+    active_accent().colors().0
+}
+
+pub fn accent_hover() -> Color32 {
+    active_accent().colors().1
+}
+
+pub fn accent_dim() -> Color32 {
+    active_accent().colors().2
+}
+
+pub fn selected_fill() -> Color32 {
+    active_accent().colors().3
+}
+
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     let mut style = (*ctx.global_style()).clone();
@@ -49,11 +116,11 @@ pub fn apply(ctx: &egui::Context) {
     style.visuals.faint_bg_color = SURFACE;
     style.visuals.extreme_bg_color = INPUT_BG;
     style.visuals.text_edit_bg_color = Some(INPUT_BG);
-    style.visuals.hyperlink_color = ACCENT_HOVER;
+    style.visuals.hyperlink_color = accent_hover();
     style.visuals.warn_fg_color = WARNING;
     style.visuals.error_fg_color = DANGER;
-    style.visuals.selection.bg_fill = ACCENT_DIM;
-    style.visuals.selection.stroke = Stroke::new(1.0, ACCENT_HOVER);
+    style.visuals.selection.bg_fill = accent_dim();
+    style.visuals.selection.stroke = Stroke::new(1.0, accent_hover());
     style.visuals.collapsing_header_frame = true;
     style.visuals.indent_has_left_vline = false;
     style.visuals.slider_trailing_fill = true;
@@ -78,22 +145,22 @@ pub fn apply(ctx: &egui::Context) {
     style.visuals.widgets.hovered = widget_visuals(
         SURFACE_HOVER,
         SURFACE_HOVER,
-        Stroke::new(1.0, ACCENT),
-        Stroke::new(1.0, ACCENT_HOVER),
+        Stroke::new(1.0, accent()),
+        Stroke::new(1.0, accent_hover()),
         6,
     );
     style.visuals.widgets.active = widget_visuals(
         SURFACE_ACTIVE,
-        ACCENT_DIM,
-        Stroke::new(1.0, ACCENT),
-        Stroke::new(1.5, ACCENT_HOVER),
+        accent_dim(),
+        Stroke::new(1.0, accent()),
+        Stroke::new(1.5, accent_hover()),
         6,
     );
     style.visuals.widgets.open = widget_visuals(
         SURFACE_ACTIVE,
         SURFACE_ACTIVE,
-        Stroke::new(1.0, ACCENT),
-        Stroke::new(1.0, ACCENT_HOVER),
+        Stroke::new(1.0, accent()),
+        Stroke::new(1.0, accent_hover()),
         6,
     );
 
@@ -193,7 +260,7 @@ pub fn muted(text: impl Into<String>) -> RichText {
 }
 
 pub fn badge(text: &str) -> RichText {
-    RichText::new(text).size(10.0).strong().color(ACCENT)
+    RichText::new(text).size(10.0).strong().color(accent())
 }
 
 pub fn action_button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
@@ -216,8 +283,8 @@ pub fn small_button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
 pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
     ui.add(
         egui::Button::new(RichText::new(label).strong().color(APP_BG))
-            .fill(ACCENT)
-            .stroke(Stroke::new(1.0, ACCENT))
+            .fill(accent())
+            .stroke(Stroke::new(1.0, accent()))
             .min_size(Vec2::new(0.0, 34.0))
             .corner_radius(CornerRadius::same(7)),
     )
@@ -225,7 +292,7 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
 
 pub fn mode_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let button = egui::Button::new(RichText::new(label).strong().color(if selected {
-        ACCENT_HOVER
+        accent_hover()
     } else {
         MUTED
     }))
@@ -233,7 +300,9 @@ pub fn mode_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
     .min_size(Vec2::new(0.0, 32.0))
     .corner_radius(CornerRadius::same(6));
     let button = if selected {
-        button.fill(SELECTED).stroke(Stroke::new(1.0, ACCENT))
+        button
+            .fill(selected_fill())
+            .stroke(Stroke::new(1.0, accent()))
     } else {
         button
     };

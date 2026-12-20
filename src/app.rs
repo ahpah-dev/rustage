@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense,
@@ -13,7 +13,7 @@ use rustage::model::{
     Color, Easing, Element, ElementKind, GameBody, GameSettings, Keyframe, Project, Slide,
     Transform, Vec2 as ModelVec2,
 };
-use rustage::video::{VideoOptions, export_video_to_path};
+use rustage::video::{VideoError, VideoOptions, export_video_to_path, validate_export_paths};
 
 use crate::app_render::{
     CanvasView, allocate_canvas, color32, draw_slide, draw_world, hit_test, model_color,
@@ -29,10 +29,38 @@ enum Mode {
     Play,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingAction {
+    New,
+    Open,
+    Close,
+}
+
+#[derive(Default)]
+struct ShortcutState {
+    present: bool,
+    play: bool,
+    escape: bool,
+    next: bool,
+    previous: bool,
+    reset: bool,
+    help: bool,
+    undo: bool,
+    redo: bool,
+    duplicate: bool,
+    delete: bool,
+    save: bool,
+    open: bool,
+    new: bool,
+    command: bool,
+    shift: bool,
+}
+
 #[derive(Clone)]
 struct DragState {
     element_id: u64,
     original: Element,
+    canvas_id: egui::Id,
 }
 
 enum ExportMessage {
@@ -42,13 +70,16 @@ enum ExportMessage {
 
 struct ExportState {
     receiver: Receiver<ExportMessage>,
+    output_path: PathBuf,
     frame: usize,
     total: usize,
 }
 
 pub struct RustageApp {
     project: Project,
+    saved_project: Project,
     project_path: Option<PathBuf>,
+    source_path: Option<PathBuf>,
     selected_slide: usize,
     selected_element: Option<u64>,
     selected_keyframe: Option<usize>,
@@ -60,6 +91,19 @@ pub struct RustageApp {
     game_accumulator: f32,
     drag: Option<DragState>,
     dirty: bool,
+    undo_stack: Vec<Project>,
+    redo_stack: Vec<Project>,
+    last_history_at: Option<Instant>,
+    coalescing_active: bool,
+    coalescing_id: Option<egui::Id>,
+    coalescing_drag: bool,
+    suppress_history: bool,
+    pending_action: Option<PendingAction>,
+    close_approved: bool,
+    show_help: bool,
+    accent: theme::Accent,
+    snap_to_grid: bool,
+    show_grid: bool,
     status: String,
     show_export: bool,
     export: Option<ExportState>,
@@ -70,14 +114,24 @@ pub struct RustageApp {
 }
 
 impl RustageApp {
-    fn new(project: Option<Project>, cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(
+        project: Option<Project>,
+        source_path: Option<PathBuf>,
+        cc: &eframe::CreationContext<'_>,
+    ) -> Self {
         theme::apply(&cc.egui_ctx);
+        Self::with_source(project, source_path)
+    }
 
+    fn with_source(project: Option<Project>, source_path: Option<PathBuf>) -> Self {
         let project = project.unwrap_or_default();
         let export_fps = project.fps;
+        let saved_project = project.clone();
         Self {
             project,
-            project_path: None,
+            saved_project,
+            project_path: source_path.clone(),
+            source_path,
             selected_slide: 0,
             selected_element: None,
             selected_keyframe: None,
@@ -89,6 +143,19 @@ impl RustageApp {
             game_accumulator: 0.0,
             drag: None,
             dirty: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_history_at: None,
+            coalescing_active: false,
+            coalescing_id: None,
+            coalescing_drag: false,
+            suppress_history: false,
+            pending_action: None,
+            close_approved: false,
+            show_help: false,
+            accent: theme::Accent::Teal,
+            snap_to_grid: false,
+            show_grid: true,
             status: "Welcome to Rustage — the demo includes slides, motion, and a playable level."
                 .into(),
             show_export: false,
@@ -102,7 +169,9 @@ impl RustageApp {
 
     fn replace_project(&mut self, project: Project, path: Option<PathBuf>) {
         self.export_fps = project.fps;
+        self.saved_project = project.clone();
         self.project = project;
+        self.source_path = path.clone();
         self.project_path = path;
         self.selected_slide = 0;
         self.selected_element = None;
@@ -114,6 +183,171 @@ impl RustageApp {
         self.game = None;
         self.drag = None;
         self.dirty = false;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_history_at = None;
+        self.coalescing_active = false;
+        self.coalescing_id = None;
+        self.coalescing_drag = false;
+        self.suppress_history = true;
+        self.pending_action = None;
+        self.close_approved = false;
+    }
+
+    fn refresh_dirty(&mut self) {
+        self.dirty = self.project != self.saved_project;
+    }
+
+    fn next_id_or_status(&mut self) -> Option<u64> {
+        let id = self.project.next_id();
+        if id.is_none() {
+            self.status =
+                "Cannot add content: project ID space is exhausted (u64::MAX is in use).".into();
+        }
+        id
+    }
+
+    fn allocate_ids(&mut self, count: usize) -> Option<Vec<u64>> {
+        let ids = self.project.next_id().and_then(|first| {
+            (0..count)
+                .map(|offset| {
+                    let offset = u64::try_from(offset).ok()?;
+                    first.checked_add(offset)
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        if ids.is_none() {
+            self.status =
+                "Cannot duplicate: project ID space is exhausted (u64::MAX is in use).".into();
+        }
+        ids
+    }
+
+    fn continuous_id(&self, ctx: &egui::Context) -> Option<egui::Id> {
+        if let Some(drag) = &self.drag {
+            Some(drag.canvas_id)
+        } else if ctx.text_edit_focused() {
+            ctx.memory(|memory| memory.focused())
+        } else {
+            None
+        }
+    }
+
+    fn capture_history(
+        &mut self,
+        before: Project,
+        continuous_before: Option<egui::Id>,
+        continuous_after: Option<egui::Id>,
+    ) {
+        if !self.suppress_history && self.project != before {
+            let now = Instant::now();
+            let within_session = self
+                .last_history_at
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(400));
+            let after_is_drag = self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| Some(drag.canvas_id) == continuous_after);
+            let identity_continues = match (continuous_before, continuous_after) {
+                (Some(before_id), Some(after_id)) => {
+                    before_id == after_id
+                        && self.coalescing_id == Some(after_id)
+                        && self.coalescing_drag == after_is_drag
+                }
+                // A final drag delta may join its drag session. Focus loss from
+                // a text editor must not absorb a discrete button edit.
+                (Some(before_id), None) => {
+                    self.coalescing_id == Some(before_id) && self.coalescing_drag
+                }
+                _ => false,
+            };
+            let continue_session = self.coalescing_active && within_session && identity_continues;
+            if !continue_session {
+                self.undo_stack.push(before);
+                if self.undo_stack.len() > 64 {
+                    let excess = self.undo_stack.len() - 64;
+                    self.undo_stack.drain(0..excess);
+                }
+            }
+            if let Some(id) = continuous_after {
+                self.coalescing_active = true;
+                self.coalescing_id = Some(id);
+                self.coalescing_drag = after_is_drag;
+                self.last_history_at = Some(now);
+            } else {
+                self.coalescing_active = false;
+                self.coalescing_id = None;
+                self.coalescing_drag = false;
+                self.last_history_at = None;
+            }
+            self.redo_stack.clear();
+        } else if continuous_after.is_none() {
+            self.coalescing_active = false;
+            self.coalescing_id = None;
+            self.coalescing_drag = false;
+            self.last_history_at = None;
+        }
+        self.suppress_history = false;
+        self.refresh_dirty();
+    }
+
+    fn record_edit(&mut self, edit: impl FnOnce(&mut Self)) {
+        let before = self.project.clone();
+        edit(self);
+        self.capture_history(before, None, None);
+    }
+
+    fn restore_snapshot(&mut self, snapshot: Project) {
+        self.export_fps = snapshot.fps;
+        self.project = snapshot;
+        self.selected_slide = self
+            .selected_slide
+            .min(self.project.slides.len().saturating_sub(1));
+        self.selected_element = self.selected_element.filter(|id| {
+            self.project
+                .slides
+                .get(self.selected_slide)
+                .is_some_and(|slide| slide.elements.iter().any(|element| element.id == *id))
+        });
+        self.selected_keyframe = None;
+        self.playhead = 0.0;
+        self.presentation_time = 0.0;
+        self.playing = false;
+        self.game = None;
+        self.drag = None;
+        self.refresh_dirty();
+        self.last_history_at = None;
+        self.coalescing_active = false;
+        self.coalescing_id = None;
+        self.coalescing_drag = false;
+    }
+
+    fn undo(&mut self) {
+        if self.mode != Mode::Editor {
+            return;
+        }
+        let Some(snapshot) = self.undo_stack.pop() else {
+            self.status = "Nothing to undo.".into();
+            return;
+        };
+        self.redo_stack.push(self.project.clone());
+        self.restore_snapshot(snapshot);
+        self.suppress_history = true;
+        self.status = "Undid last change.".into();
+    }
+
+    fn redo(&mut self) {
+        if self.mode != Mode::Editor {
+            return;
+        }
+        let Some(snapshot) = self.redo_stack.pop() else {
+            self.status = "Nothing to redo.".into();
+            return;
+        };
+        self.undo_stack.push(self.project.clone());
+        self.restore_snapshot(snapshot);
+        self.suppress_history = true;
+        self.status = "Redid last change.".into();
     }
 
     fn set_mode(&mut self, ctx: &egui::Context, mode: Mode) {
@@ -121,6 +355,10 @@ impl RustageApp {
             return;
         }
         self.mode = mode;
+        self.last_history_at = None;
+        self.coalescing_active = false;
+        self.coalescing_id = None;
+        self.coalescing_drag = false;
         self.drag = None;
         self.playing = false;
         match mode {
@@ -182,42 +420,102 @@ impl RustageApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let keys = ctx.input(|input| {
-            (
-                input.key_pressed(egui::Key::F5),
-                input.key_pressed(egui::Key::F6),
-                input.key_pressed(egui::Key::Escape),
-                input.key_pressed(egui::Key::ArrowRight),
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::Space),
-                input.key_pressed(egui::Key::PageDown),
-                input.key_pressed(egui::Key::PageUp),
-                input.key_pressed(egui::Key::Enter),
-                input.key_pressed(egui::Key::R),
-            )
+        let keys = ctx.input(|input| ShortcutState {
+            present: input.key_pressed(egui::Key::F5),
+            play: input.key_pressed(egui::Key::F6),
+            escape: input.key_pressed(egui::Key::Escape),
+            next: input.key_pressed(egui::Key::ArrowRight)
+                || input.key_pressed(egui::Key::Space)
+                || input.key_pressed(egui::Key::PageDown)
+                || input.key_pressed(egui::Key::Enter),
+            previous: input.key_pressed(egui::Key::ArrowLeft)
+                || input.key_pressed(egui::Key::PageUp),
+            reset: input.key_pressed(egui::Key::R),
+            help: input.key_pressed(egui::Key::F1),
+            undo: input.key_pressed(egui::Key::Z),
+            redo: input.key_pressed(egui::Key::Y),
+            duplicate: input.key_pressed(egui::Key::D),
+            delete: input.key_pressed(egui::Key::Delete) || input.key_pressed(egui::Key::Backspace),
+            save: input.key_pressed(egui::Key::S),
+            open: input.key_pressed(egui::Key::O),
+            new: input.key_pressed(egui::Key::N),
+            command: input.modifiers.command,
+            shift: input.modifiers.shift,
         });
-        if keys.0 && self.mode != Mode::Present {
+
+        if keys.escape && self.pending_action.is_some() {
+            self.pending_action = None;
+            self.close_approved = false;
+            return;
+        }
+        if self.pending_action.is_some() || self.close_approved {
+            return;
+        }
+        if keys.help {
+            self.show_help = !self.show_help;
+            return;
+        }
+        if keys.escape && self.show_help {
+            self.show_help = false;
+            return;
+        }
+        if keys.command && keys.save {
+            self.save_project(false);
+            return;
+        }
+        if keys.command && keys.open {
+            self.request_open();
+            return;
+        }
+        if keys.command && keys.new {
+            self.request_new();
+            return;
+        }
+        if self.mode == Mode::Editor && !ctx.text_edit_focused() && self.drag.is_none() {
+            if keys.command && keys.undo {
+                if keys.shift {
+                    self.redo();
+                } else {
+                    self.undo();
+                }
+                return;
+            }
+            if keys.command && keys.redo {
+                self.redo();
+                return;
+            }
+            if keys.command && keys.duplicate {
+                self.record_edit(|app| app.duplicate_selected_element());
+                return;
+            }
+            if keys.delete {
+                self.record_edit(|app| app.delete_selected_element());
+                return;
+            }
+        }
+
+        if keys.present && self.mode != Mode::Present {
             self.set_mode(ctx, Mode::Present);
             return;
         }
-        if keys.1 && self.mode == Mode::Editor {
+        if keys.play && self.mode == Mode::Editor {
             self.set_mode(ctx, Mode::Play);
             return;
         }
         match self.mode {
             Mode::Present => {
-                if keys.2 {
+                if keys.escape {
                     self.set_mode(ctx, Mode::Editor);
-                } else if keys.3 || keys.5 || keys.6 || keys.8 {
+                } else if keys.next {
                     self.advance_presentation(ctx, true);
-                } else if keys.4 || keys.7 {
+                } else if keys.previous {
                     self.advance_presentation(ctx, false);
                 }
             }
             Mode::Play => {
-                if keys.2 {
+                if keys.escape {
                     self.set_mode(ctx, Mode::Editor);
-                } else if keys.9
+                } else if keys.reset
                     && let Some(world) = &mut self.game
                 {
                     world.reset();
@@ -228,6 +526,7 @@ impl RustageApp {
     }
 
     fn logic_tick(&mut self, ctx: &egui::Context) {
+        self.refresh_dirty();
         self.poll_export();
         self.handle_shortcuts(ctx);
         let dt = ctx.input(|input| input.stable_dt.min(0.1));
@@ -306,7 +605,7 @@ impl RustageApp {
         ui.horizontal(|ui| {
             let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
             let painter = ui.painter_at(logo_rect);
-            painter.rect_filled(logo_rect, CornerRadius::same(10), theme::ACCENT);
+            painter.rect_filled(logo_rect, CornerRadius::same(10), theme::accent());
             painter.text(
                 logo_rect.center(),
                 Align2::CENTER_CENTER,
@@ -334,11 +633,10 @@ impl RustageApp {
             ui.separator();
             ui.add_space(4.0);
             if theme::action_button(ui, "New").clicked() {
-                self.replace_project(blank_project(), None);
-                self.status = "Created a new project.".into();
+                self.request_new();
             }
             if theme::action_button(ui, "Open").clicked() {
-                self.open_project();
+                self.request_open();
             }
             if theme::action_button(ui, "Save").clicked() {
                 self.save_project(false);
@@ -401,12 +699,39 @@ impl RustageApp {
         }
     }
 
+    fn create_new_project(&mut self) {
+        self.replace_project(blank_project(), None);
+        self.status = "Created a new project.".into();
+    }
+
+    fn request_new(&mut self) {
+        self.refresh_dirty();
+        if self.dirty {
+            self.pending_action = Some(PendingAction::New);
+        } else {
+            self.create_new_project();
+        }
+    }
+
+    fn request_open(&mut self) {
+        self.refresh_dirty();
+        if self.dirty {
+            self.pending_action = Some(PendingAction::Open);
+        } else {
+            self.open_project();
+        }
+    }
+
     fn open_project(&mut self) {
         let path = rfd::FileDialog::new()
             .add_filter("Rustage project", &["rustage"])
             .set_title("Open Rustage project")
             .pick_file();
         if let Some(path) = path {
+            if let Err(error) = self.validate_project_path_against_export(&path) {
+                self.status = format!("Could not open project during video export: {error}");
+                return;
+            }
             match Project::load(&path) {
                 Ok(project) => {
                     self.replace_project(project, Some(path.clone()));
@@ -428,26 +753,49 @@ impl RustageApp {
             self.project_path.clone()
         };
         if let Some(path) = path.map(|path| ensure_extension(path, "rustage")) {
-            match self.project.save(&path) {
-                Ok(()) => {
-                    self.project_path = Some(path.clone());
-                    self.dirty = false;
-                    self.status = format!("Saved {}", path.display());
-                }
-                Err(error) => self.status = format!("Could not save project: {error}"),
+            self.save_project_to(path);
+        }
+    }
+
+    fn validate_project_path_against_export(&self, path: &Path) -> Result<(), VideoError> {
+        if let Some(export) = &self.export {
+            validate_export_paths(path, &export.output_path)?;
+        }
+        Ok(())
+    }
+
+    fn save_project_to(&mut self, path: PathBuf) {
+        if let Err(error) = self.validate_project_path_against_export(&path) {
+            self.status = format!("Could not save project during video export: {error}");
+            return;
+        }
+        match self.project.save(&path) {
+            Ok(()) => {
+                self.saved_project = self.project.clone();
+                self.source_path = Some(path.clone());
+                self.project_path = Some(path.clone());
+                self.dirty = false;
+                self.last_history_at = None;
+                self.coalescing_active = false;
+                self.coalescing_id = None;
+                self.coalescing_drag = false;
+                self.status = format!("Saved {}", path.display());
             }
+            Err(error) => self.status = format!("Could not save project: {error}"),
         }
     }
 
     fn slides_panel(&mut self, ui: &mut Ui) {
         enum SlideAction {
             Add,
+            Duplicate(usize),
             Select(usize),
             Delete(usize),
             Move(usize, usize),
         }
         enum ElementAction {
             Select(u64),
+            Duplicate(u64),
             Delete(u64),
         }
 
@@ -458,6 +806,12 @@ impl RustageApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::small_button(ui, "+ Add").clicked() {
                     slide_action = Some(SlideAction::Add);
+                }
+                if theme::small_button(ui, "Duplicate")
+                    .on_hover_text("Duplicate the selected slide")
+                    .clicked()
+                {
+                    slide_action = Some(SlideAction::Duplicate(self.selected_slide));
                 }
             });
         });
@@ -474,12 +828,12 @@ impl RustageApp {
                     let slide = self.project.slides[index].clone();
                     let selected = self.selected_slide == index;
                     let fill = if selected {
-                        theme::SELECTED
+                        theme::selected_fill()
                     } else {
                         theme::SURFACE
                     };
                     let border = if selected {
-                        theme::ACCENT
+                        theme::accent()
                     } else {
                         theme::BORDER
                     };
@@ -572,6 +926,16 @@ impl RustageApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let count = self.project.slides[self.selected_slide].elements.len();
                 ui.label(theme::muted(format!("{count} total")));
+                if theme::small_button(ui, "Copy")
+                    .on_hover_text("Duplicate the selected element (Ctrl+D)")
+                    .clicked()
+                {
+                    if let Some(id) = self.selected_element {
+                        element_action = Some(ElementAction::Duplicate(id));
+                    } else {
+                        self.status = "Select an element before duplicating.".into();
+                    }
+                }
             });
         });
         ui.horizontal_wrapped(|ui| {
@@ -605,12 +969,12 @@ impl RustageApp {
                     let id = element.id;
                     let selected = self.selected_element == Some(id);
                     let fill = if selected {
-                        theme::SELECTED
+                        theme::selected_fill()
                     } else {
                         theme::SURFACE
                     };
                     let border = if selected {
-                        theme::ACCENT
+                        theme::accent()
                     } else {
                         theme::BORDER
                     };
@@ -655,19 +1019,8 @@ impl RustageApp {
             });
 
         match slide_action {
-            Some(SlideAction::Add) => {
-                let id = self.project.next_id();
-                let number = self.project.slides.len() + 1;
-                self.project.slides.push(Slide {
-                    id,
-                    name: format!("Slide {number}"),
-                    background: Color::rgb(20, 24, 34),
-                    duration: 5.0,
-                    elements: Vec::new(),
-                });
-                self.select_slide(self.project.slides.len() - 1);
-                self.dirty = true;
-            }
+            Some(SlideAction::Add) => self.add_slide(),
+            Some(SlideAction::Duplicate(index)) => self.duplicate_slide(index),
             Some(SlideAction::Select(index)) => self.select_slide(index),
             Some(SlideAction::Delete(index)) => {
                 if self.project.slides.len() > 1 {
@@ -690,22 +1043,34 @@ impl RustageApp {
                 self.selected_element = Some(id);
                 self.selected_keyframe = None;
             }
-            Some(ElementAction::Delete(id)) => {
-                self.project.slides[self.selected_slide]
-                    .elements
-                    .retain(|element| element.id != id);
-                if self.selected_element == Some(id) {
-                    self.selected_element = None;
-                    self.selected_keyframe = None;
-                }
-                self.dirty = true;
-            }
+            Some(ElementAction::Duplicate(id)) => self.duplicate_element(id),
+            Some(ElementAction::Delete(id)) => self.delete_element(id),
             None => {}
         }
     }
 
+    fn add_slide(&mut self) {
+        let Some(id) = self.next_id_or_status() else {
+            return;
+        };
+        let number = self.project.slides.len() + 1;
+        self.project.slides.push(Slide {
+            id,
+            name: format!("Slide {number}"),
+            background: Color::rgb(20, 24, 34),
+            duration: 5.0,
+            notes: String::new(),
+            elements: Vec::new(),
+        });
+        self.select_slide(self.project.slides.len() - 1);
+        self.dirty = true;
+        self.status = "Added slide.".into();
+    }
+
     fn add_element(&mut self, kind: ElementKind) {
-        let id = self.project.next_id();
+        let Some(id) = self.next_id_or_status() else {
+            return;
+        };
         let (name, color, transform) = match &kind {
             ElementKind::Text { .. } => (
                 "Text",
@@ -758,6 +1123,79 @@ impl RustageApp {
         self.selected_element = Some(id);
         self.selected_keyframe = None;
         self.dirty = true;
+    }
+
+    fn duplicate_selected_element(&mut self) {
+        if let Some(id) = self.selected_element {
+            self.duplicate_element(id);
+        } else {
+            self.status = "Select an element before duplicating.".into();
+        }
+    }
+
+    fn delete_selected_element(&mut self) {
+        if let Some(id) = self.selected_element {
+            self.delete_element(id);
+        } else {
+            self.status = "Select an element before deleting.".into();
+        }
+    }
+
+    fn delete_element(&mut self, id: u64) {
+        self.project.slides[self.selected_slide]
+            .elements
+            .retain(|element| element.id != id);
+        if self.selected_element == Some(id) {
+            self.selected_element = None;
+            self.selected_keyframe = None;
+        }
+        self.dirty = true;
+        self.status = "Deleted element.".into();
+    }
+
+    fn duplicate_slide(&mut self, index: usize) {
+        let Some(original) = self.project.slides.get(index).cloned() else {
+            return;
+        };
+        let Some(ids) = self.allocate_ids(original.elements.len() + 1) else {
+            return;
+        };
+        let mut slide = original;
+        slide.id = ids[0];
+        slide.name = format!("{} copy", slide.name);
+        for (element, id) in slide.elements.iter_mut().zip(ids.into_iter().skip(1)) {
+            element.id = id;
+        }
+        self.project.slides.insert(index + 1, slide);
+        self.select_slide(index + 1);
+        self.dirty = true;
+        self.status = "Duplicated slide.".into();
+    }
+
+    fn duplicate_element(&mut self, id: u64) {
+        let slide = &self.project.slides[self.selected_slide];
+        let Some(index) = slide.elements.iter().position(|element| element.id == id) else {
+            return;
+        };
+        let mut element = slide.elements[index].clone();
+        let Some(new_id) = self.next_id_or_status() else {
+            return;
+        };
+        element.id = new_id;
+        element.name = format!("{} copy", element.name);
+        element.transform.x += 24.0;
+        element.transform.y += 24.0;
+        for keyframe in &mut element.keyframes {
+            keyframe.transform.x += 24.0;
+            keyframe.transform.y += 24.0;
+        }
+        self.project.slides[self.selected_slide]
+            .elements
+            .insert(index + 1, element);
+        self.selected_element = Some(new_id);
+        self.selected_keyframe = None;
+        self.dirty = true;
+        self.status = "Duplicated element.".into();
     }
 
     fn inspector_panel(&mut self, ui: &mut Ui) {
@@ -831,6 +1269,17 @@ impl RustageApp {
                     "Background",
                     &mut self.project.slides[self.selected_slide].background,
                 );
+                ui.add_space(8.0);
+                ui.label(theme::section_label("Speaker notes"));
+                changed |= ui
+                    .add(
+                        egui::TextEdit::multiline(
+                            &mut self.project.slides[self.selected_slide].notes,
+                        )
+                        .desired_rows(3)
+                        .hint_text("Notes for the presenter (saved with this slide)"),
+                    )
+                    .changed();
 
                 let element_index = self.project.slides[self.selected_slide]
                     .elements
@@ -972,15 +1421,6 @@ impl RustageApp {
                         selected_key_after = None;
                         changed = true;
                     }
-                    if selected_key_after != self.selected_keyframe {
-                        // Keep the base transform as a useful editing snapshot for the selected key.
-                        if let Some(index) =
-                            selected_key_after.filter(|index| *index < element.keyframes.len())
-                        {
-                            element.transform = element.keyframes[index].transform;
-                            changed = true;
-                        }
-                    }
                     ui.add_space(8.0);
                     if theme::danger_button(ui, "Delete element").clicked() {
                         delete_element = true;
@@ -1050,6 +1490,12 @@ impl RustageApp {
                     self.project.fps,
                     self.project.total_duration()
                 )));
+                if theme::small_button(ui, "F1 Help")
+                    .on_hover_text("Shortcuts and display settings")
+                    .clicked()
+                {
+                    self.show_help = true;
+                }
             });
         });
         ui.add_space(4.0);
@@ -1066,6 +1512,20 @@ impl RustageApp {
             }
             if theme::action_button(ui, "+ Keyframe").clicked() {
                 self.add_keyframe_at_playhead();
+            }
+            if ui
+                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                .on_hover_text("Undo (Ctrl/Cmd+Z)")
+                .clicked()
+            {
+                self.undo();
+            }
+            if ui
+                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                .on_hover_text("Redo (Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y)")
+                .clicked()
+            {
+                self.redo();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
@@ -1084,7 +1544,6 @@ impl RustageApp {
         if ui.add_sized([slider_width, 28.0], slider).changed() {
             self.playing = false;
             self.selected_keyframe = None;
-            self.dirty = true;
         }
 
         let markers: Vec<(u64, Vec<f32>)> = self.project.slides[self.selected_slide]
@@ -1140,7 +1599,7 @@ impl RustageApp {
             for time in times {
                 let x = track_left + (time / duration).clamp(0.0, 1.0) * track_width;
                 let color = if self.selected_element == Some(element_id) {
-                    theme::ACCENT_HOVER
+                    theme::accent_hover()
                 } else {
                     theme::PURPLE
                 };
@@ -1153,9 +1612,9 @@ impl RustageApp {
                 Pos2::new(playhead_x, rect.top() + 5.0),
                 Pos2::new(playhead_x, rect.bottom() - 14.0),
             ],
-            Stroke::new(2.0, theme::ACCENT),
+            Stroke::new(2.0, theme::accent()),
         );
-        painter.circle_filled(Pos2::new(playhead_x, track_y), 5.0, theme::ACCENT_HOVER);
+        painter.circle_filled(Pos2::new(playhead_x, track_y), 5.0, theme::accent_hover());
         if response.clicked()
             && let Some(pointer) = response.interact_pointer_pos()
         {
@@ -1172,7 +1631,7 @@ impl RustageApp {
                 if self.dirty {
                     theme::WARNING
                 } else {
-                    theme::ACCENT
+                    theme::accent()
                 },
             );
             ui.label(theme::muted(self.status.clone()));
@@ -1213,7 +1672,7 @@ impl RustageApp {
 
         let (response, painter, view) =
             allocate_canvas(ui, self.project.width, self.project.height);
-        paint_canvas_backdrop(&painter, response.rect);
+        paint_canvas_backdrop(&painter, response.rect, self.show_grid);
         paint_slide_shadow(&painter, view.rect);
         draw_slide(
             &painter,
@@ -1248,6 +1707,7 @@ impl RustageApp {
                         .map(|original| DragState {
                             element_id: id,
                             original,
+                            canvas_id: response.id,
                         })
                 });
             }
@@ -1256,17 +1716,25 @@ impl RustageApp {
             && let Some(drag) = self.drag.clone()
         {
             let delta = response.total_drag_delta().unwrap_or_default() / view.scale;
+            let snap_to_grid = self.snap_to_grid;
+            let snap = move |value: f32| {
+                if snap_to_grid {
+                    (value / 16.0).round() * 16.0
+                } else {
+                    value
+                }
+            };
             let element = self.project.slides[self.selected_slide]
                 .elements
                 .iter_mut()
                 .find(|element| element.id == drag.element_id);
             if let Some(element) = element {
-                element.transform.x = drag.original.transform.x + delta.x;
-                element.transform.y = drag.original.transform.y + delta.y;
+                element.transform.x = snap(drag.original.transform.x + delta.x);
+                element.transform.y = snap(drag.original.transform.y + delta.y);
                 for (index, key) in element.keyframes.iter_mut().enumerate() {
                     if let Some(original) = drag.original.keyframes.get(index) {
-                        key.transform.x = original.transform.x + delta.x;
-                        key.transform.y = original.transform.y + delta.y;
+                        key.transform.x = snap(original.transform.x + delta.x);
+                        key.transform.y = snap(original.transform.y + delta.y);
                     }
                 }
                 self.dirty = true;
@@ -1280,7 +1748,7 @@ impl RustageApp {
     fn play_canvas(&mut self, ui: &mut Ui) {
         let (response, painter, view) =
             allocate_canvas(ui, self.project.width, self.project.height);
-        paint_canvas_backdrop(&painter, response.rect);
+        paint_canvas_backdrop(&painter, response.rect, self.show_grid);
         paint_slide_shadow(&painter, view.rect);
         if let Some(world) = &self.game {
             draw_world(&painter, view, world);
@@ -1343,6 +1811,10 @@ impl RustageApp {
     }
 
     fn begin_export(&mut self) {
+        if self.export.is_some() {
+            self.status = "A video export is already in progress.".into();
+            return;
+        }
         if let Err(error) = self.project.validate() {
             self.status = format!("Fix the project before exporting: {error}");
             return;
@@ -1352,8 +1824,15 @@ impl RustageApp {
             .set_title("Export video")
             .set_file_name(format!("{}.avi", self.project.name))
             .save_file();
-        let Some(path) = path.map(|path| ensure_extension(path, "avi")) else {
+        let Some(path) = path else {
             return;
+        };
+        let path = match resolve_export_path(self.source_path.as_deref(), path) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = format!("Export canceled: {error}");
+                return;
+            }
         };
         let project = self.project.clone();
         let options = VideoOptions {
@@ -1383,6 +1862,7 @@ impl RustageApp {
             Ok(_handle) => {
                 self.export = Some(ExportState {
                     receiver,
+                    output_path: path.clone(),
                     frame: 0,
                     total: 0,
                 });
@@ -1391,14 +1871,8 @@ impl RustageApp {
             Err(error) => self.status = format!("Could not start video export: {error}"),
         }
     }
-}
 
-impl eframe::App for RustageApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.logic_tick(ctx);
-    }
-
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui_inner(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         if self.mode == Mode::Present {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -1450,9 +1924,164 @@ impl eframe::App for RustageApp {
             });
         self.export_window(ui);
     }
+
+    fn help_window(&mut self, ui: &mut Ui) {
+        if !self.show_help {
+            return;
+        }
+        let mut open = self.show_help;
+        egui::Window::new("Shortcuts & display")
+            .open(&mut open)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                ui.label(theme::section_label("Interface accent"));
+                ui.horizontal(|ui| {
+                    for accent in theme::Accent::ALL {
+                        if theme::mode_button(ui, accent.label(), self.accent == accent).clicked() {
+                            self.accent = accent;
+                            theme::set_accent(accent);
+                            theme::apply(ui.ctx());
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+                ui.checkbox(&mut self.show_grid, "Show canvas grid");
+                ui.checkbox(
+                    &mut self.snap_to_grid,
+                    "Snap dragged elements to a 16 px grid",
+                );
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(theme::section_label("Keyboard shortcuts"));
+                egui::Grid::new("shortcut_grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (keys, action) in [
+                            ("F1", "Show or hide this panel"),
+                            ("Ctrl/Cmd+S", "Save project"),
+                            ("Ctrl/Cmd+O", "Open project"),
+                            ("Ctrl/Cmd+N", "New project"),
+                            ("Ctrl/Cmd+Z", "Undo"),
+                            ("Ctrl/Cmd+Shift+Z / Y", "Redo"),
+                            ("Ctrl/Cmd+D", "Duplicate selected element"),
+                            ("Delete / Backspace", "Delete selected element"),
+                            ("F5 / F6", "Present / play selected slide"),
+                            ("Esc", "Return to editor or cancel dialog"),
+                            ("Right / Space / Enter", "Next slide while presenting"),
+                            ("Left / Page Up", "Previous slide while presenting"),
+                            ("A/D or Left/Right", "Move while playing"),
+                            ("Space / W / Up", "Jump while playing"),
+                            ("R", "Reset while playing"),
+                        ] {
+                            ui.label(RichText::new(keys).monospace().color(theme::accent()));
+                            ui.label(theme::muted(action));
+                            ui.end_row();
+                        }
+                    });
+            });
+        self.show_help = open;
+    }
+
+    fn handle_native_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|input| input.viewport().close_requested()) || self.close_approved {
+            return;
+        }
+        self.refresh_dirty();
+        if self.dirty {
+            self.pending_action = Some(PendingAction::Close);
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+    }
+
+    fn complete_pending_action(&mut self, ctx: &egui::Context) {
+        match self.pending_action.take() {
+            Some(PendingAction::Close) => {
+                self.close_approved = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(PendingAction::New) => self.create_new_project(),
+            Some(PendingAction::Open) => self.open_project(),
+            None => {}
+        }
+    }
+
+    fn pending_action_ui(&mut self, ui: &mut Ui) {
+        let Some(action) = self.pending_action else {
+            return;
+        };
+        let mut save = false;
+        let mut discard = false;
+        let mut cancel = false;
+        let response = egui::Modal::new(egui::Id::unique("unsaved_changes_modal"))
+            .frame(theme::surface_frame())
+            .show(ui.ctx(), |ui| {
+                ui.label(RichText::new("Unsaved changes").size(18.0).strong());
+                let destination = match action {
+                    PendingAction::New => "create a new project",
+                    PendingAction::Open => "open another project",
+                    PendingAction::Close => "close Rustage",
+                };
+                ui.label(theme::muted(format!(
+                    "Save your changes before you {destination}?"
+                )));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, "Save").clicked() {
+                        save = true;
+                    }
+                    if theme::action_button(ui, "Discard").clicked() {
+                        discard = true;
+                    }
+                    if theme::action_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        cancel |= response.should_close();
+
+        if save {
+            self.save_project(false);
+            self.refresh_dirty();
+            if !self.dirty {
+                self.complete_pending_action(ui.ctx());
+            }
+        } else if discard {
+            self.complete_pending_action(ui.ctx());
+        } else if cancel {
+            self.pending_action = None;
+            self.close_approved = false;
+        }
+    }
 }
 
-pub fn run(project: Option<Project>) -> eframe::Result<()> {
+impl eframe::App for RustageApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_native_close(ctx);
+        self.logic_tick(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let continuous_before = self.continuous_id(ui.ctx());
+        let before = (self.mode == Mode::Editor).then(|| self.project.clone());
+        self.ui_inner(ui, frame);
+        self.help_window(ui);
+        self.pending_action_ui(ui);
+        if let Some(before) = before {
+            let continuous_after = self.continuous_id(ui.ctx());
+            self.capture_history(before, continuous_before, continuous_after);
+        } else {
+            self.suppress_history = false;
+            self.coalescing_active = false;
+            self.coalescing_id = None;
+            self.coalescing_drag = false;
+            self.last_history_at = None;
+            self.refresh_dirty();
+        }
+    }
+}
+
+pub fn run(project: Option<Project>, source_path: Option<PathBuf>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rustage — slides, motion, and play")
@@ -1464,7 +2093,7 @@ pub fn run(project: Option<Project>) -> eframe::Result<()> {
     eframe::run_native(
         "Rustage",
         options,
-        Box::new(move |cc| Ok(Box::new(RustageApp::new(project, cc)))),
+        Box::new(move |cc| Ok(Box::new(RustageApp::new(project, source_path, cc)))),
     )
 }
 
@@ -1480,6 +2109,7 @@ fn blank_project() -> Project {
             name: "Slide 1".into(),
             background: Color::rgb(20, 24, 34),
             duration: 5.0,
+            notes: String::new(),
             elements: Vec::new(),
         }],
         game: GameSettings {
@@ -1507,6 +2137,14 @@ fn ensure_extension(path: PathBuf, extension: &str) -> PathBuf {
     } else {
         path.with_extension(extension)
     }
+}
+
+fn resolve_export_path(source: Option<&Path>, chosen: PathBuf) -> Result<PathBuf, VideoError> {
+    let output = ensure_extension(chosen, "avi");
+    if let Some(source) = source {
+        validate_export_paths(source, &output)?;
+    }
+    Ok(output)
 }
 
 fn drag_value<T>(
@@ -1598,8 +2236,11 @@ fn color_editor(ui: &mut Ui, label: &str, color: &mut Color) -> bool {
     }
 }
 
-fn paint_canvas_backdrop(painter: &egui::Painter, rect: Rect) {
+fn paint_canvas_backdrop(painter: &egui::Painter, rect: Rect, show_grid: bool) {
     painter.rect_filled(rect, CornerRadius::same(10), theme::CANVAS_BG);
+    if !show_grid {
+        return;
+    }
     let painter = painter.with_clip_rect(rect);
     let step = 32.0;
     let mut x = rect.left() + step;
@@ -1639,4 +2280,421 @@ fn paint_slide_border(painter: &egui::Painter, rect: Rect) {
         Stroke::new(1.0, theme::BORDER),
         egui::StrokeKind::Inside,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(project: Project) -> RustageApp {
+        RustageApp::with_source(Some(project), None)
+    }
+
+    #[test]
+    fn id_exhaustion_does_not_mutate_project_or_dirty_state() {
+        let mut project = Project::new("IDs", 100, 100, 30);
+        project.slides[0].id = u64::MAX;
+        let mut app = test_app(project);
+        let before = app.project.clone();
+
+        app.add_slide();
+        app.add_element(ElementKind::Rectangle);
+
+        assert_eq!(app.project, before);
+        assert!(!app.dirty);
+        assert!(app.status.contains("exhausted"));
+    }
+
+    #[test]
+    fn duplicate_slide_assigns_fresh_ids_and_preserves_the_original() {
+        let mut project = Project::new("Duplicate", 100, 100, 30);
+        project.slides[0].notes = "Presenter notes".into();
+        project.slides[0].elements.push(Element::rectangle(
+            10,
+            "Box",
+            Color::WHITE,
+            Transform::default(),
+        ));
+        let original = project.clone();
+        let mut app = test_app(project);
+
+        app.duplicate_slide(0);
+
+        assert_eq!(app.project.slides.len(), 2);
+        assert_eq!(app.project.slides[0], original.slides[0]);
+        let duplicate = &app.project.slides[1];
+        assert_ne!(duplicate.id, original.slides[0].id);
+        assert_ne!(duplicate.elements[0].id, original.slides[0].elements[0].id);
+        assert_eq!(duplicate.notes, "Presenter notes");
+        assert_eq!(app.selected_slide, 1);
+        assert!(app.dirty);
+        app.project.validate().unwrap();
+    }
+
+    #[test]
+    fn duplicate_element_offsets_transform_and_preserves_keyframes() {
+        let mut project = Project::new("Duplicate", 100, 100, 30);
+        project.slides[0].elements.push(
+            Element::rectangle(10, "Box", Color::WHITE, Transform::default()).with_keyframes(vec![
+                Keyframe::new(1.0, Transform::default(), Easing::SmoothStep),
+            ]),
+        );
+        let mut app = test_app(project);
+        let original = app.project.slides[0].elements[0].clone();
+
+        app.duplicate_element(10);
+
+        let elements = &app.project.slides[0].elements;
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0], original);
+        assert_ne!(elements[1].id, original.id);
+        assert_eq!(elements[1].transform.x, original.transform.x + 24.0);
+        assert_eq!(elements[1].transform.y, original.transform.y + 24.0);
+        assert_eq!(elements[1].keyframes.len(), original.keyframes.len());
+        assert_eq!(elements[1].keyframes[0].time, original.keyframes[0].time);
+        assert_eq!(
+            elements[1].keyframes[0].easing,
+            original.keyframes[0].easing
+        );
+        assert_eq!(
+            elements[1].keyframes[0].transform.x,
+            original.keyframes[0].transform.x + 24.0
+        );
+        assert_eq!(app.selected_element, Some(elements[1].id));
+        app.project.validate().unwrap();
+    }
+
+    fn request_native_close(ctx: &egui::Context) {
+        ctx.input_mut(|input| {
+            input
+                .raw
+                .viewports
+                .get_mut(&input.raw.viewport_id)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+        });
+    }
+
+    fn viewport_commands(ctx: &egui::Context) -> Vec<egui::ViewportCommand> {
+        ctx.viewport_for(ctx.viewport_id(), |viewport| viewport.commands.clone())
+    }
+
+    #[test]
+    fn dirty_native_close_is_canceled_until_confirmed() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(Project::new("Close", 100, 100, 30));
+        app.project.name = "Unsaved".into();
+        request_native_close(&ctx);
+
+        app.handle_native_close(&ctx);
+
+        assert!(matches!(app.pending_action, Some(PendingAction::Close)));
+        assert!(!app.close_approved);
+        assert!(matches!(
+            viewport_commands(&ctx).as_slice(),
+            [egui::ViewportCommand::CancelClose]
+        ));
+
+        let confirm_ctx = egui::Context::default();
+        app.complete_pending_action(&confirm_ctx);
+        assert!(app.pending_action.is_none());
+        assert!(app.close_approved);
+        assert!(matches!(
+            viewport_commands(&confirm_ctx).as_slice(),
+            [egui::ViewportCommand::Close]
+        ));
+    }
+
+    #[test]
+    fn clean_native_close_is_not_canceled() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(Project::new("Close", 100, 100, 30));
+        request_native_close(&ctx);
+
+        app.handle_native_close(&ctx);
+
+        assert!(app.pending_action.is_none());
+        assert!(!app.close_approved);
+        assert!(viewport_commands(&ctx).is_empty());
+    }
+
+    #[test]
+    fn undo_redo_restores_project_and_saved_dirty_baseline() {
+        let original = Project::new("History", 100, 100, 30);
+        let mut app = test_app(original.clone());
+        app.project.name = "Changed".into();
+        app.capture_history(original.clone(), None, None);
+        assert!(app.dirty);
+        assert_eq!(app.undo_stack.len(), 1);
+
+        let before_undo = app.project.clone();
+        app.undo();
+        app.capture_history(before_undo, None, None);
+        assert_eq!(app.project, original);
+        assert!(!app.dirty);
+        assert_eq!(app.redo_stack.len(), 1);
+
+        let before_redo = app.project.clone();
+        app.redo();
+        app.capture_history(before_redo, None, None);
+        assert_eq!(app.project.name, "Changed");
+        assert!(app.dirty);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert!(app.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn replacing_project_clears_history_and_resets_the_baseline() {
+        let original = Project::new("Original", 100, 100, 30);
+        let mut app = test_app(original.clone());
+        app.project.name = "Changed".into();
+        app.capture_history(original, None, None);
+        assert!(!app.undo_stack.is_empty());
+        let before_replace = app.project.clone();
+
+        app.replace_project(Project::new("Replacement", 200, 100, 30), None);
+        app.capture_history(before_replace, None, None);
+
+        assert!(app.undo_stack.is_empty());
+        assert!(app.redo_stack.is_empty());
+        assert!(!app.dirty);
+        assert_eq!(app.project, app.saved_project);
+    }
+
+    #[test]
+    fn logic_driven_edits_are_discrete_undoable_actions() {
+        let mut project = Project::new("History", 100, 100, 30);
+        project.slides[0].elements.push(Element::rectangle(
+            10,
+            "Box",
+            Color::WHITE,
+            Transform::default(),
+        ));
+        let original = project.clone();
+        let mut app = test_app(project);
+        app.selected_element = Some(10);
+
+        app.record_edit(|app| app.duplicate_selected_element());
+        assert_eq!(app.project.slides[0].elements.len(), 2);
+        app.record_edit(|app| app.delete_selected_element());
+        assert_eq!(app.project.slides[0].elements.len(), 1);
+        assert_eq!(app.undo_stack.len(), 2);
+
+        app.undo();
+        assert_eq!(app.project.slides[0].elements.len(), 2);
+        app.undo();
+        assert_eq!(app.project, original);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn discrete_edit_then_drag_has_separate_undo_steps() {
+        let original = Project::new("History", 100, 100, 30);
+        let mut app = test_app(original);
+        let drag_id = egui::Id::unique("discrete_then_drag");
+        app.record_edit(|app| app.add_element(ElementKind::Rectangle));
+        let after_add = app.project.clone();
+        assert_eq!(app.undo_stack.len(), 1);
+        let dragged = app.project.slides[0].elements[0].clone();
+        app.drag = Some(DragState {
+            element_id: dragged.id,
+            original: dragged,
+            canvas_id: drag_id,
+        });
+
+        let before_drag = app.project.clone();
+        app.project.slides[0].elements[0].transform.x += 5.0;
+        app.capture_history(before_drag, None, Some(drag_id));
+        let before_second_delta = app.project.clone();
+        app.project.slides[0].elements[0].transform.x += 5.0;
+        app.capture_history(before_second_delta, Some(drag_id), Some(drag_id));
+        let before_drag_end = app.project.clone();
+        app.project.slides[0].elements[0].transform.x += 5.0;
+        app.drag = None;
+        app.capture_history(before_drag_end, Some(drag_id), None);
+
+        assert_eq!(app.undo_stack.len(), 2);
+        assert!(!app.coalescing_active);
+        app.undo();
+        assert_eq!(app.project, after_add);
+        app.undo();
+        assert_eq!(app.project.slides[0].elements.len(), 0);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn long_continuous_drag_remains_one_undo_step() {
+        let mut project = Project::new("History", 100, 100, 30);
+        project.slides[0].elements.push(Element::rectangle(
+            10,
+            "Box",
+            Color::WHITE,
+            Transform::default(),
+        ));
+        let original = project.clone();
+        let mut app = test_app(project);
+        let drag_id = egui::Id::unique("long_drag");
+        let dragged = app.project.slides[0].elements[0].clone();
+        app.drag = Some(DragState {
+            element_id: dragged.id,
+            original: dragged,
+            canvas_id: drag_id,
+        });
+
+        let before_first = app.project.clone();
+        app.project.slides[0].elements[0].transform.x += 10.0;
+        app.capture_history(before_first, None, Some(drag_id));
+        for _ in 0..3 {
+            app.last_history_at = Some(Instant::now() - Duration::from_millis(300));
+            let before = app.project.clone();
+            app.project.slides[0].elements[0].transform.x += 10.0;
+            app.capture_history(before, Some(drag_id), Some(drag_id));
+            assert_eq!(app.undo_stack.len(), 1);
+        }
+        let before_end = app.project.clone();
+        app.project.slides[0].elements[0].transform.x += 10.0;
+        app.drag = None;
+        app.capture_history(before_end, Some(drag_id), None);
+
+        assert_eq!(app.undo_stack.len(), 1);
+        assert!(!app.coalescing_active);
+        assert!(app.last_history_at.is_none());
+        app.undo();
+        assert_eq!(app.project, original);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn different_text_widgets_have_independent_undo_sessions() {
+        let original = Project::new("History", 100, 100, 30);
+        let mut app = test_app(original.clone());
+        let project_name_id = egui::Id::unique("project_name");
+        let slide_name_id = egui::Id::unique("slide_name");
+
+        let before_project_edit = app.project.clone();
+        app.project.name = "Project edit".into();
+        app.capture_history(before_project_edit, None, Some(project_name_id));
+        let before_slide_edit = app.project.clone();
+        app.project.slides[0].name = "Slide edit".into();
+        app.capture_history(
+            before_slide_edit.clone(),
+            Some(project_name_id),
+            Some(slide_name_id),
+        );
+
+        assert_eq!(app.undo_stack.len(), 2);
+        app.undo();
+        assert_eq!(app.project, before_slide_edit);
+        assert_eq!(app.project.name, "Project edit");
+        assert_eq!(app.project.slides[0].name, original.slides[0].name);
+        app.undo();
+        assert_eq!(app.project, original);
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn text_focus_loss_does_not_coalesce_a_discrete_button_edit() {
+        let original = Project::new("History", 100, 100, 30);
+        let mut app = test_app(original.clone());
+        let text_id = egui::Id::unique("text_then_button");
+
+        let before_text = app.project.clone();
+        app.project.name = "Text edit".into();
+        app.capture_history(before_text, None, Some(text_id));
+        let before_button = app.project.clone();
+        app.add_element(ElementKind::Rectangle);
+        app.capture_history(before_button.clone(), Some(text_id), None);
+
+        assert_eq!(app.undo_stack.len(), 2);
+        app.undo();
+        assert_eq!(app.project, before_button);
+        assert_eq!(app.project.name, "Text edit");
+        assert!(app.project.slides[0].elements.is_empty());
+        app.undo();
+        assert_eq!(app.project, original);
+    }
+
+    #[test]
+    fn save_resets_coalescing_so_undo_returns_to_the_saved_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("project.rustage");
+        let original = Project::new("A", 100, 100, 30);
+        let mut app = test_app(original.clone());
+        app.project_path = Some(path);
+        let text_id = egui::Id::unique("save_coalescing");
+
+        let before_b = app.project.clone();
+        app.project.name = "B".into();
+        app.capture_history(before_b, None, Some(text_id));
+        app.save_project(false);
+        assert!(!app.dirty);
+        assert!(app.last_history_at.is_none());
+
+        let before_c = app.project.clone();
+        app.project.name = "C".into();
+        app.capture_history(before_c, None, Some(text_id));
+        app.undo();
+
+        assert_eq!(app.project.name, "B");
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn cli_source_path_is_also_the_save_path() {
+        let path = PathBuf::from("project.rustage");
+        let app =
+            RustageApp::with_source(Some(Project::new("CLI", 100, 100, 30)), Some(path.clone()));
+        assert_eq!(app.project_path, Some(path.clone()));
+        assert_eq!(app.source_path, Some(path));
+    }
+
+    #[test]
+    fn save_during_export_rejects_output_aliases_but_allows_a_safe_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("movie.avi");
+        std::fs::create_dir(directory.path().join("sub")).unwrap();
+        let output_alias = directory.path().join("sub").join("..").join("movie.avi");
+        let original_source = directory.path().join("original.rustage");
+        let mut app = test_app(Project::new("Before", 100, 100, 30));
+        app.source_path = Some(original_source.clone());
+        app.project_path = Some(original_source.clone());
+        app.project.name = "Changed".into();
+        app.refresh_dirty();
+        let (_sender, receiver) = channel();
+        app.export = Some(ExportState {
+            receiver,
+            output_path: output.clone(),
+            frame: 0,
+            total: 1,
+        });
+
+        app.save_project_to(output_alias);
+
+        assert!(!output.exists());
+        assert_eq!(app.source_path, Some(original_source));
+        assert!(app.dirty);
+        assert!(app.status.contains("during video export"));
+
+        let safe_path = directory.path().join("safe.rustage");
+        app.save_project_to(safe_path.clone());
+        assert!(!app.dirty);
+        assert_eq!(app.source_path, Some(safe_path.clone()));
+        assert_eq!(Project::load(safe_path).unwrap().name, "Changed");
+    }
+
+    #[test]
+    fn gui_export_path_is_normalized_and_checked_before_worker_start() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("project.avi");
+        Project::new("Source", 100, 100, 30).save(&source).unwrap();
+
+        let result = resolve_export_path(Some(&source), directory.path().join("project"));
+        assert!(matches!(result, Err(VideoError::SameFile { .. })));
+
+        let output = resolve_export_path(Some(&source), directory.path().join("movie")).unwrap();
+        assert_eq!(output, directory.path().join("movie.avi"));
+        let output = resolve_export_path(None, directory.path().join("new-project")).unwrap();
+        assert_eq!(output, directory.path().join("new-project.avi"));
+    }
 }

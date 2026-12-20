@@ -7,9 +7,8 @@
 
 use std::error::Error;
 use std::fmt;
-use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use image::RgbImage;
 use image::codecs::jpeg::JpegEncoder;
@@ -52,7 +51,15 @@ pub struct ExportProgress {
 #[derive(Debug)]
 pub enum VideoError {
     InvalidOptions(&'static str),
-    InvalidDuration { slide: usize, duration: f32 },
+    InvalidDuration {
+        slide: usize,
+        duration: f32,
+    },
+    /// The export input and output paths refer to the same file.
+    SameFile {
+        input: PathBuf,
+        output: PathBuf,
+    },
     RiffTooLarge,
     PositionOverflow,
     FrameMapping,
@@ -69,6 +76,12 @@ impl fmt::Display for VideoError {
             Self::InvalidDuration { slide, duration } => write!(
                 formatter,
                 "slide {slide} has an invalid duration ({duration}); expected a finite non-negative value"
+            ),
+            Self::SameFile { input, output } => write!(
+                formatter,
+                "refusing to export: input {} and output {} refer to the same file",
+                input.display(),
+                output.display()
             ),
             Self::RiffTooLarge => write!(formatter, "the RIFF/AVI file would exceed u32 sizes"),
             Self::PositionOverflow => write!(formatter, "the output stream position overflowed"),
@@ -127,19 +140,121 @@ pub fn export_video<W: Write + Seek, F: FnMut(ExportProgress)>(
     write_prepared(project, writer, options, &prepared, progress)
 }
 
-/// Export a project to a newly created file.
+/// Export a project to a file, writing to a unique temporary sibling first and
+/// then atomically replacing the destination where the platform supports it.
+///
+/// On any failure the temporary file is removed and any pre-existing
+/// destination file is left untouched.
 pub fn export_video_to_path<F: FnMut(ExportProgress)>(
     project: &Project,
     path: &Path,
     options: VideoOptions,
     progress: F,
 ) -> Result<(), VideoError> {
-    // Prepare before creating the file so invalid options/durations do not
-    // leave a newly truncated output behind.
+    // Prepare before creating the temp file so invalid options/durations do
+    // not leave any files behind.
     let prepared = prepare_export(project, options)?;
-    let file = File::create(path)?;
-    let writer = BufWriter::new(file);
-    write_prepared(project, writer, options, &prepared, progress)
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("export.avi"));
+
+    // Create a uniquely-named temporary file in the destination directory so
+    // the final persist is a same-filesystem rename that never clobbers
+    // unrelated files.  If the temp file is not persisted it is deleted
+    // automatically when dropped.
+    let mut temp = tempfile::Builder::new()
+        .prefix(&format!(".{}.", file_name.to_string_lossy()))
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+
+    // Write and sync.  On any error the `?` early-returns, `temp` is dropped,
+    // the temporary file is removed, and any existing destination is
+    // preserved.
+    {
+        let writer = BufWriter::new(&mut temp);
+        write_prepared(project, writer, options, &prepared, progress)?;
+    }
+    temp.as_file().sync_all()?;
+    match std::fs::metadata(path) {
+        Ok(metadata) => temp.as_file().set_permissions(metadata.permissions())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    // Atomically replace the destination: rename(2) on Unix and
+    // MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows.
+    temp.persist(path).map_err(|error| {
+        // Drop the returned temp file so it is removed on persist failure.
+        drop(error.file);
+        VideoError::Io(error.error)
+    })?;
+    Ok(())
+}
+
+fn canonical_prospective_path(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Some(parent.canonicalize().ok()?.join(file_name))
+}
+
+fn prospective_paths_equal(input: &Path, output: &Path) -> bool {
+    let (Some(input), Some(output)) = (
+        canonical_prospective_path(input),
+        canonical_prospective_path(output),
+    ) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        input.as_os_str().to_string_lossy().to_lowercase()
+            == output.as_os_str().to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        input == output
+    }
+}
+
+/// Validate that export input and output paths do not refer to the same file.
+///
+/// Exact path equality is rejected immediately. When both paths exist,
+/// `same-file` establishes file identity, resolving aliases, symlinks, hard
+/// links, and case-insensitive names. If either path is missing, both parent
+/// directories are canonicalized and joined with their file names for a
+/// best-effort prospective-path comparison, including Windows case aliases.
+pub fn validate_export_paths(input: &Path, output: &Path) -> Result<(), VideoError> {
+    if input == output {
+        return Err(VideoError::SameFile {
+            input: input.to_path_buf(),
+            output: output.to_path_buf(),
+        });
+    }
+    match same_file::is_same_file(input, output) {
+        Ok(true) => Err(VideoError::SameFile {
+            input: input.to_path_buf(),
+            output: output.to_path_buf(),
+        }),
+        Ok(false) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if prospective_paths_equal(input, output) {
+                Err(VideoError::SameFile {
+                    input: input.to_path_buf(),
+                    output: output.to_path_buf(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 struct PreparedExport {
@@ -963,5 +1078,330 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(fourcc_at(&bytes, 0), b"RIFF");
         assert_eq!(u32_at(&bytes, 4) as usize, bytes.len() - 8);
+    }
+
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rustage-video-test-{}-{}-{unique}",
+            std::process::id(),
+            tag
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn count_temp_files(dir: &Path) -> usize {
+        // tempfile names look like `.output.avi.<random>.tmp`.
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with('.') && name.ends_with(".tmp")
+            })
+            .count()
+    }
+
+    #[test]
+    fn path_export_replaces_existing_destination() {
+        let dir = temp_test_dir("replace");
+        let path = dir.join("output.avi");
+        // Pre-existing destination with sentinel content.
+        std::fs::write(&path, b"sentinel-old-content").unwrap();
+
+        let mut project = Project::new("replace test", 2, 2, 2);
+        project.slides = vec![Slide::new(1, "frame", Color::BLACK, 0.5)];
+        export_video_to_path(&project, &path, options(), |_| {}).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(fourcc_at(&bytes, 0), b"RIFF");
+        assert_ne!(&bytes[..8], b"sentinel");
+        assert_eq!(count_temp_files(&dir), 0, "no temp files should remain");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_export_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_test_dir("permissions");
+        let path = dir.join("output.avi");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut project = Project::new("permissions test", 2, 2, 2);
+        project.slides = vec![Slide::new(1, "frame", Color::BLACK, 0.5)];
+
+        export_video_to_path(&project, &path, options(), |_| {}).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_export_preserves_existing_destination_on_prepare_error() {
+        let dir = temp_test_dir("preserve");
+        let path = dir.join("output.avi");
+        let sentinel = b"sentinel-old-content";
+        std::fs::write(&path, sentinel).unwrap();
+
+        // Invalid options cause prepare_export to fail before any file is made.
+        let mut project = Project::new("preserve test", 2, 2, 2);
+        project.slides = vec![Slide::new(1, "frame", Color::BLACK, 0.5)];
+        let bad_options = VideoOptions {
+            width: 0,
+            ..options()
+        };
+        let result = export_video_to_path(&project, &path, bad_options, |_| {});
+        assert!(matches!(result, Err(VideoError::InvalidOptions(_))));
+
+        // Original destination must be untouched.
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, sentinel);
+        assert_eq!(count_temp_files(&dir), 0, "no temp files should remain");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_export_preserves_existing_destination_on_invalid_duration() {
+        let dir = temp_test_dir("preserve-duration");
+        let path = dir.join("output.avi");
+        let sentinel = b"sentinel-old-content";
+        std::fs::write(&path, sentinel).unwrap();
+
+        let mut project = Project::new("preserve duration test", 2, 2, 2);
+        project.slides = vec![Slide::new(1, "bad", Color::BLACK, f32::NAN)];
+        let result = export_video_to_path(&project, &path, options(), |_| {});
+        assert!(matches!(
+            result,
+            Err(VideoError::InvalidDuration { slide: 0, .. })
+        ));
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, sentinel);
+        assert_eq!(count_temp_files(&dir), 0, "no temp files should remain");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_export_persist_failure_preserves_destination_and_cleans_temp_file() {
+        let dir = temp_test_dir("preserve-persist");
+        let destination = dir.join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let sentinel = destination.join("sentinel");
+        std::fs::write(&sentinel, b"keep me").unwrap();
+        let mut project = Project::new("persist failure", 2, 2, 2);
+        project.slides = vec![Slide::new(1, "frame", Color::BLACK, 0.5)];
+
+        let result = export_video_to_path(&project, &destination, options(), |_| {});
+
+        assert!(matches!(result, Err(VideoError::Io(_))));
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep me");
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(count_temp_files(&dir), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_export_leaves_no_temp_file_on_success() {
+        let dir = temp_test_dir("no-temp-success");
+        let path = dir.join("output.avi");
+
+        let mut project = Project::new("no temp success", 2, 2, 2);
+        project.slides = vec![Slide::new(1, "frame", Color::BLACK, 0.5)];
+        export_video_to_path(&project, &path, options(), |_| {}).unwrap();
+
+        assert!(path.exists());
+        assert_eq!(
+            count_temp_files(&dir),
+            0,
+            "no temp files should remain after success"
+        );
+        // Only the destination file should exist in the directory.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name().to_string_lossy(), "output.avi");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_export_does_not_clobber_unrelated_temp_pattern_files() {
+        let dir = temp_test_dir("no-clobber");
+        let path = dir.join("output.avi");
+        // Create a file that resembles our temp naming pattern to ensure the
+        // uniquely-named temp file never clobbers it.
+        let pre_existing = dir.join(".output.avi.unrelated123.tmp");
+        std::fs::write(&pre_existing, b"do-not-clobber").unwrap();
+
+        let mut project = Project::new("no clobber", 2, 2, 2);
+        project.slides = vec![Slide::new(1, "frame", Color::BLACK, 0.5)];
+        export_video_to_path(&project, &path, options(), |_| {}).unwrap();
+
+        // The pre-existing file must be untouched.
+        let bytes = std::fs::read(&pre_existing).unwrap();
+        assert_eq!(bytes, b"do-not-clobber");
+        // The export must have succeeded.
+        assert!(path.exists());
+        assert_eq!(fourcc_at(&std::fs::read(&path).unwrap(), 0), b"RIFF");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_paths_rejects_exact_same_path() {
+        let dir = temp_test_dir("validate-exact");
+        let path = dir.join("project.rustage");
+        std::fs::write(&path, b"{}").unwrap();
+
+        let result = validate_export_paths(&path, &path);
+        assert!(matches!(result, Err(VideoError::SameFile { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_paths_rejects_exact_same_path_when_missing() {
+        let dir = temp_test_dir("validate-exact-missing");
+        let path = dir.join("missing.rustage");
+
+        // Exact equality is rejected even when neither file exists.
+        let result = validate_export_paths(&path, &path);
+        assert!(matches!(result, Err(VideoError::SameFile { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_paths_rejects_parent_dir_alias_when_both_paths_are_missing() {
+        let dir = temp_test_dir("validate-prospective-parent-alias");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let input = dir.join("sub").join("..").join("movie.avi");
+        let output = dir.join("movie.avi");
+        assert_ne!(input, output);
+        assert!(!input.exists());
+        assert!(!output.exists());
+
+        let result = validate_export_paths(&input, &output);
+        assert!(matches!(result, Err(VideoError::SameFile { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validate_export_paths_rejects_case_alias_when_both_paths_are_missing() {
+        let dir = temp_test_dir("validate-prospective-case-alias");
+        let input = dir.join("Movie.avi");
+        let output = dir.join("movie.avi");
+        assert_ne!(input, output);
+
+        let result = validate_export_paths(&input, &output);
+        assert!(matches!(result, Err(VideoError::SameFile { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_paths_allows_distinct_missing_files() {
+        let dir = temp_test_dir("validate-distinct-missing");
+        let input = dir.join("input.avi");
+        let output = dir.join("output.avi");
+
+        assert!(validate_export_paths(&input, &output).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_paths_rejects_dot_alias_of_existing_input() {
+        let dir = temp_test_dir("validate-dot-alias");
+        let input = dir.join("project.rustage");
+        std::fs::write(&input, b"{}").unwrap();
+
+        // Rust Path equality normalizes interior `.` components away, so this
+        // alias is caught by the exact-path check.
+        let output = dir.join(".").join("project.rustage");
+        assert_eq!(input, output);
+
+        let result = validate_export_paths(&input, &output);
+        assert!(matches!(result, Err(VideoError::SameFile { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_paths_rejects_parent_dir_alias_of_existing_input() {
+        let dir = temp_test_dir("validate-parent-alias");
+        let input = dir.join("project.rustage");
+        std::fs::write(&input, b"{}").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+        // `dir/sub/../project.rustage` is textually different (Path equality
+        // keeps the `..` component) but resolves to the same file, so the
+        // same-file identity check must catch it.
+        let output = dir.join("sub").join("..").join("project.rustage");
+        assert_ne!(input, output);
+
+        let result = validate_export_paths(&input, &output);
+        assert!(matches!(result, Err(VideoError::SameFile { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_paths_rejects_hard_link_alias() {
+        let dir = temp_test_dir("validate-hardlink");
+        let input = dir.join("project.rustage");
+        std::fs::write(&input, b"{}").unwrap();
+        let output = dir.join("alias.rustage");
+        std::fs::hard_link(&input, &output).unwrap();
+        assert_ne!(input, output);
+
+        let result = validate_export_paths(&input, &output);
+        assert!(matches!(result, Err(VideoError::SameFile { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_paths_allows_new_output_file() {
+        let dir = temp_test_dir("validate-new-output");
+        let input = dir.join("project.rustage");
+        std::fs::write(&input, b"{}").unwrap();
+        let output = dir.join("output.avi");
+
+        // Output does not exist yet (NotFound) and is genuinely distinct.
+        let result = validate_export_paths(&input, &output);
+        assert!(result.is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_paths_allows_distinct_existing_files() {
+        let dir = temp_test_dir("validate-distinct");
+        let input = dir.join("project.rustage");
+        let output = dir.join("output.avi");
+        std::fs::write(&input, b"{}").unwrap();
+        std::fs::write(&output, b"old video").unwrap();
+
+        assert!(validate_export_paths(&input, &output).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_export_paths_allows_same_filename_in_different_directories() {
+        let dir_a = temp_test_dir("validate-dir-a");
+        let dir_b = temp_test_dir("validate-dir-b");
+        let input = dir_a.join("project.rustage");
+        let output = dir_b.join("project.rustage");
+        std::fs::write(&input, b"{}").unwrap();
+        std::fs::write(&output, b"{}").unwrap();
+
+        assert!(validate_export_paths(&input, &output).is_ok());
+        std::fs::remove_dir_all(&dir_a).unwrap();
+        std::fs::remove_dir_all(&dir_b).unwrap();
     }
 }
