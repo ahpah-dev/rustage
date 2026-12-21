@@ -2,14 +2,16 @@
 
 **One pure-Rust canvas for slides, motion, and play.**
 
-Rustage v0.2 is a tested desktop application that combines three tools in one shared document:
+Rustage v0.3 is a tested desktop application that combines three tools in one shared document:
 
 - **Presentation maker:** create, duplicate, and reorder slides; add and duplicate text and shapes; edit colors and transforms; save projects; edit speaker notes; and present full-screen.
 - **Video animation maker:** animate elements with keyframes, scrub a timeline, preview motion, and export a real MJPEG AVI video.
 - **2D game engine:** mark elements as players, static bodies, or solid colliders, then play the selected slide with gravity, movement, jumping, and collisions.
-- **Complete editing workflow:** bounded undo/redo, keyboard shortcuts, three interface accent themes, optional canvas grid, and 16-pixel drag snapping.
+- **Complete editing workflow:** bounded undo/redo, keyboard shortcuts, optional canvas grid, and 16-pixel drag snapping.
+- **Deep UI customization:** 10 accent colors, 4 corner styles (Sharp/Rounded/Soft/Pill), 3 density levels (Compact/Comfortable/Spacious), adjustable UI scale (0.75x–1.5x), and light/dark mode — all live-previewed from the F1 settings panel.
+- **Rich text system:** per-element font family (Sans/Serif/Mono/Rounded/Custom), font weight (Light/Regular/Medium/Bold/Black), italic, underline, text alignment (Left/Center/Right), line spacing, and letter spacing — all editable from a clean, organized inspector panel.
 
-> **Status:** v0.2 is the stable release channel, with atomic file replacement and unsaved-change guards. It is still not a feature-complete replacement for PowerPoint, a commercial video editor, or a production game engine. Current limits are listed below.
+> **Status:** v0.3 is the stable release channel, with atomic file replacement and unsaved-change guards. It is still not a feature-complete replacement for PowerPoint, a commercial video editor, or a production game engine. Current limits are listed below.
 
 ## Made with Mistral 5 Flash
 
@@ -82,15 +84,16 @@ cargo run --release -- export rustage-demo.rustage rustage-demo.avi --width 640 
 
 ## Project format
 
-Projects are validated, pretty-printed JSON with the `.rustage` extension. One `Project` contains slides, canvas settings, fps, and game settings. Each slide includes optional speaker notes and owns its elements. Each element owns its base transform, local-slide keyframes, and optional physics body, so the editor, presenter, game world, and video exporter all use the same source of truth.
+Projects are validated, pretty-printed JSON with the `.rustage` extension. One `Project` contains slides, canvas settings, fps, and game settings. Each slide includes optional speaker notes and owns its elements. Each element owns its base transform, local-slide keyframes, optional physics body, and — for text elements — a full `TextStyle` (font family, weight, alignment, line spacing, letter spacing, italic, underline), so the editor, presenter, game world, and video exporter all use the same source of truth.
 
-The format version remains `1`. Speaker notes use a defaulted field, so projects saved without notes still load normally.
+The format version remains `1`. Speaker notes and text style fields use defaulted serde fields, so projects saved by older versions still load normally.
 
 ## Current limits
 
 - No PPTX import/export, slide transitions, dedicated presenter-notes display, audio, or video trimming yet.
 - Exported video is **MJPEG AVI without an audio track**. It is intended for broad desktop-player compatibility, not minimum-size delivery.
-- The built-in export font renders A–Z, digits, and common punctuation; lowercase is mapped to uppercase. Desktop text editing supports normal Unicode text through `egui`.
+- The built-in export font renders A–Z, digits, and common punctuation; lowercase is mapped to uppercase. Desktop text editing supports normal Unicode text through `egui`. Font weight, italic, and underline are editor-only — the software video renderer uses the built-in bitmap font.
+- Custom font loading (`FontFamily::Custom`) is reserved for a future release; it currently falls back to the default proportional font.
 - Game physics uses axis-aligned bounding boxes and solid static colliders. Rotation is visual only; dynamic-versus-dynamic collision and slopes are not included.
 - Video export is intentionally simple: hard cuts between slides and no hardware-accelerated encoding.
 - Atomic replacement requires write/rename permission on the destination directory and enough temporary disk space for both the old and new file. Existing permission bits are copied where supported; ACLs and ownership metadata may not be preserved. Atomic replacement does not provide power-loss durability.
@@ -106,7 +109,7 @@ src/
 ├── video.rs       JPEG encoding, atomic AVI export, and RIFF/AVI MJPEG muxing
 ├── app.rs         Native desktop workflow, history, dialogs, and editor state
 ├── app_render.rs  Interactive egui canvas rendering
-├── theme.rs       Custom widgets, palette, and live accent themes
+├── theme.rs       Custom widgets, palette, accent themes, density, corner styles, and UI scale
 ├── main.rs        GUI entry point and headless CLI
 └── lib.rs         Reusable engine library
 ```

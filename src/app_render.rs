@@ -4,7 +4,9 @@ use eframe::egui::{
 };
 use rustage::animation::sample_transform;
 use rustage::engine::GameWorld;
-use rustage::model::{Color, Element, ElementKind, Slide, Transform, Vec2 as ModelVec2};
+use rustage::model::{
+    Color, Element, ElementKind, FontFamily, Slide, TextAlign, Transform, Vec2 as ModelVec2,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct CanvasView {
@@ -138,22 +140,42 @@ fn draw_element(painter: &Painter, view: CanvasView, element: &Element, transfor
                 .collect();
             painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
         }
-        ElementKind::Text { text, font_size } => {
+        ElementKind::Text {
+            text,
+            font_size,
+            style,
+        } => {
             let color = color32(element.color, 1.0);
-            let font = FontId::proportional((font_size * view.scale).max(4.0));
-            let galley = painter.layout(
-                text.clone(),
-                font,
-                color,
-                (transform.width * view.scale).max(1.0),
-            );
+            let scaled_size = (font_size * view.scale).max(4.0);
+
+            // Select font based on family
+            let font = match style.font_family {
+                FontFamily::Sans => FontId::proportional(scaled_size),
+                FontFamily::Serif => FontId::proportional(scaled_size),
+                FontFamily::Mono => FontId::monospace(scaled_size),
+                FontFamily::Rounded => FontId::proportional(scaled_size),
+                FontFamily::Custom => FontId::proportional(scaled_size),
+            };
+
+            let wrap_width = (transform.width * view.scale).max(1.0);
+            let galley = painter.layout(text.clone(), font, color, wrap_width);
+
+            // Apply alignment offset
+            let align_offset = match style.align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => (wrap_width - galley.size().x) * 0.5,
+                TextAlign::Right => wrap_width - galley.size().x,
+            };
+
             let angle = transform.rotation.to_radians();
             let original_pos = view.point(transform.x, transform.y);
             let center = view.point(
                 transform.x + transform.width * 0.5,
                 transform.y + transform.height * 0.5,
             );
-            let pos = center + rotate(original_pos - center, angle);
+            let pos = center
+                + rotate(original_pos - center, angle)
+                + EguiVec2::new(align_offset.max(0.0), 0.0);
             let mut text_shape = egui::epaint::TextShape::new(pos, galley, color);
             text_shape.angle = angle;
             text_shape.opacity_factor = transform.opacity.clamp(0.0, 1.0);

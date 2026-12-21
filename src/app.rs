@@ -10,8 +10,8 @@ use eframe::egui::{
 use rustage::animation::sample_transform;
 use rustage::engine::{GameWorld, Input};
 use rustage::model::{
-    Color, Easing, Element, ElementKind, GameBody, GameSettings, Keyframe, Project, Slide,
-    Transform, Vec2 as ModelVec2,
+    Color, Easing, Element, ElementKind, FontFamily, FontWeight, GameBody, GameSettings, Keyframe,
+    Project, Slide, TextAlign, Transform, Vec2 as ModelVec2,
 };
 use rustage::video::{VideoError, VideoOptions, export_video_to_path, validate_export_paths};
 
@@ -102,6 +102,7 @@ pub struct RustageApp {
     close_approved: bool,
     show_help: bool,
     accent: theme::Accent,
+    theme_settings: theme::ThemeSettings,
     snap_to_grid: bool,
     show_grid: bool,
     status: String,
@@ -154,6 +155,7 @@ impl RustageApp {
             close_approved: false,
             show_help: false,
             accent: theme::Accent::Teal,
+            theme_settings: theme::ThemeSettings::default(),
             snap_to_grid: false,
             show_grid: true,
             status: "Welcome to Rustage — the demo includes slides, motion, and a playable level."
@@ -943,6 +945,7 @@ impl RustageApp {
                 self.add_element(ElementKind::Text {
                     text: "Editable text".into(),
                     font_size: 42.0,
+                    style: rustage::model::TextStyle::default(),
                 });
             }
             if theme::small_button(ui, "+ Rect")
@@ -1300,10 +1303,123 @@ impl RustageApp {
                     ui.label(theme::section_label("Element"));
                     ui.label(theme::muted("Name"));
                     changed |= ui.text_edit_singleline(&mut element.name).changed();
-                    if let ElementKind::Text { text, font_size } = &mut element.kind {
-                        ui.label("Text content");
-                        changed |= ui.text_edit_multiline(text).changed();
-                        changed |= drag_value(ui, "Font size", font_size, 4.0..=300.0, 1.0);
+                    if let ElementKind::Text {
+                        text,
+                        font_size,
+                        style,
+                    } = &mut element.kind
+                    {
+                        ui.add_space(4.0);
+                        ui.label(theme::section_label("Text"));
+
+                        // Clean text content editor
+                        let text_edit = egui::TextEdit::multiline(text)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Enter your text here...");
+                        changed |= ui.add(text_edit).changed();
+
+                        ui.add_space(6.0);
+
+                        // Font size + line spacing in a row
+                        ui.horizontal(|ui| {
+                            changed |= drag_value(ui, "Size", font_size, 4.0..=300.0, 1.0);
+                            changed |=
+                                drag_value(ui, "Line", &mut style.line_spacing, 0.5..=3.0, 0.05);
+                        });
+
+                        ui.add_space(4.0);
+
+                        // Font family selector
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Font"));
+                            let mut selected_family = style.font_family;
+                            egui::ComboBox::from_id_salt("font_family")
+                                .selected_text(selected_family.label())
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for family in FontFamily::ALL {
+                                        ui.selectable_value(
+                                            &mut selected_family,
+                                            family,
+                                            family.label(),
+                                        );
+                                    }
+                                });
+                            if selected_family != style.font_family {
+                                style.font_family = selected_family;
+                                changed = true;
+                            }
+                        });
+
+                        ui.add_space(4.0);
+
+                        // Font weight + style toggles
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Weight"));
+                            let mut selected_weight = style.font_weight;
+                            egui::ComboBox::from_id_salt("font_weight")
+                                .selected_text(selected_weight.label())
+                                .width(100.0)
+                                .show_ui(ui, |ui| {
+                                    for weight in FontWeight::ALL {
+                                        ui.selectable_value(
+                                            &mut selected_weight,
+                                            weight,
+                                            weight.label(),
+                                        );
+                                    }
+                                });
+                            if selected_weight != style.font_weight {
+                                style.font_weight = selected_weight;
+                                changed = true;
+                            }
+                            if ui
+                                .checkbox(&mut style.italic, "I")
+                                .on_hover_text("Italic")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .checkbox(&mut style.underline, "U")
+                                .on_hover_text("Underline")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+
+                        ui.add_space(4.0);
+
+                        // Text alignment buttons
+                        ui.horizontal(|ui| {
+                            ui.label(theme::muted("Align"));
+                            for align in TextAlign::ALL {
+                                let label = match align {
+                                    TextAlign::Left => "Left",
+                                    TextAlign::Center => "Center",
+                                    TextAlign::Right => "Right",
+                                };
+                                if theme::mode_button(ui, label, style.align == align).clicked() {
+                                    style.align = align;
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(4.0);
+
+                        // Letter spacing
+                        changed |= drag_value(
+                            ui,
+                            "Letter spacing",
+                            &mut style.letter_spacing,
+                            -5.0..=20.0,
+                            0.5,
+                        );
+
+                        ui.add_space(4.0);
                     }
                     changed |= color_editor(ui, "Color", &mut element.color);
 
@@ -1930,55 +2046,160 @@ impl RustageApp {
             return;
         }
         let mut open = self.show_help;
-        egui::Window::new("Shortcuts & display")
+        egui::Window::new("Settings & shortcuts")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
+            .default_width(420.0)
             .show(ui.ctx(), |ui| {
-                ui.label(theme::section_label("Interface accent"));
-                ui.horizontal(|ui| {
-                    for accent in theme::Accent::ALL {
-                        if theme::mode_button(ui, accent.label(), self.accent == accent).clicked() {
-                            self.accent = accent;
-                            theme::set_accent(accent);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    // --- Appearance ---
+                    ui.label(theme::heading("Appearance"));
+                    ui.add_space(4.0);
+
+                    // Accent color swatches
+                    ui.label(theme::section_label("Accent color"));
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for accent in theme::Accent::ALL {
+                            if theme::accent_swatch_button(
+                                ui,
+                                accent,
+                                self.theme_settings.accent == accent,
+                            )
+                            .clicked()
+                            {
+                                self.theme_settings.accent = accent;
+                                self.accent = accent;
+                                theme::update_settings(|s| s.accent = accent);
+                                theme::apply(ui.ctx());
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Corner style
+                    ui.label(theme::section_label("Corner style"));
+                    ui.horizontal(|ui| {
+                        for style in theme::CornerStyle::ALL {
+                            if theme::mode_button(
+                                ui,
+                                style.label(),
+                                self.theme_settings.corner_style == style,
+                            )
+                            .clicked()
+                            {
+                                self.theme_settings.corner_style = style;
+                                theme::update_settings(|s| s.corner_style = style);
+                                theme::apply(ui.ctx());
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Density
+                    ui.label(theme::section_label("Density"));
+                    ui.horizontal(|ui| {
+                        for density in theme::Density::ALL {
+                            if theme::mode_button(
+                                ui,
+                                density.label(),
+                                self.theme_settings.density == density,
+                            )
+                            .clicked()
+                            {
+                                self.theme_settings.density = density;
+                                theme::update_settings(|s| s.density = density);
+                                theme::apply(ui.ctx());
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // UI scale
+                    ui.horizontal(|ui| {
+                        ui.label(theme::section_label("UI scale"));
+                        let mut scale = self.theme_settings.ui_scale;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut scale, 0.75..=1.5)
+                                    .step_by(0.05)
+                                    .suffix("x"),
+                            )
+                            .changed()
+                        {
+                            self.theme_settings.ui_scale = scale;
+                            theme::update_settings(|s| s.ui_scale = scale);
                             theme::apply(ui.ctx());
                             ui.ctx().request_repaint();
                         }
-                    }
-                });
-                ui.checkbox(&mut self.show_grid, "Show canvas grid");
-                ui.checkbox(
-                    &mut self.snap_to_grid,
-                    "Snap dragged elements to a 16 px grid",
-                );
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(theme::section_label("Keyboard shortcuts"));
-                egui::Grid::new("shortcut_grid")
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        for (keys, action) in [
-                            ("F1", "Show or hide this panel"),
-                            ("Ctrl/Cmd+S", "Save project"),
-                            ("Ctrl/Cmd+O", "Open project"),
-                            ("Ctrl/Cmd+N", "New project"),
-                            ("Ctrl/Cmd+Z", "Undo"),
-                            ("Ctrl/Cmd+Shift+Z / Y", "Redo"),
-                            ("Ctrl/Cmd+D", "Duplicate selected element"),
-                            ("Delete / Backspace", "Delete selected element"),
-                            ("F5 / F6", "Present / play selected slide"),
-                            ("Esc", "Return to editor or cancel dialog"),
-                            ("Right / Space / Enter", "Next slide while presenting"),
-                            ("Left / Page Up", "Previous slide while presenting"),
-                            ("A/D or Left/Right", "Move while playing"),
-                            ("Space / W / Up", "Jump while playing"),
-                            ("R", "Reset while playing"),
-                        ] {
-                            ui.label(RichText::new(keys).monospace().color(theme::accent()));
-                            ui.label(theme::muted(action));
-                            ui.end_row();
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Light/dark mode
+                    ui.horizontal(|ui| {
+                        let mut light = self.theme_settings.light_mode;
+                        if ui.checkbox(&mut light, "Light mode").changed() {
+                            self.theme_settings.light_mode = light;
+                            theme::update_settings(|s| s.light_mode = light);
+                            theme::apply(ui.ctx());
+                            ui.ctx().request_repaint();
                         }
                     });
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // --- Canvas ---
+                    ui.label(theme::heading("Canvas"));
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.show_grid, "Show canvas grid");
+                    ui.checkbox(
+                        &mut self.snap_to_grid,
+                        "Snap dragged elements to a 16 px grid",
+                    );
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // --- Keyboard shortcuts ---
+                    ui.label(theme::heading("Keyboard shortcuts"));
+                    ui.add_space(4.0);
+                    egui::Grid::new("shortcut_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 4.0])
+                        .show(ui, |ui| {
+                            for (keys, action) in [
+                                ("F1", "Show or hide this panel"),
+                                ("Ctrl/Cmd+S", "Save project"),
+                                ("Ctrl/Cmd+O", "Open project"),
+                                ("Ctrl/Cmd+N", "New project"),
+                                ("Ctrl/Cmd+Z", "Undo"),
+                                ("Ctrl/Cmd+Shift+Z / Y", "Redo"),
+                                ("Ctrl/Cmd+D", "Duplicate selected element"),
+                                ("Delete / Backspace", "Delete selected element"),
+                                ("F5 / F6", "Present / play selected slide"),
+                                ("Esc", "Return to editor or cancel dialog"),
+                                ("Right / Space / Enter", "Next slide while presenting"),
+                                ("Left / Page Up", "Previous slide while presenting"),
+                                ("A/D or Left/Right", "Move while playing"),
+                                ("Space / W / Up", "Jump while playing"),
+                                ("R", "Reset while playing"),
+                            ] {
+                                ui.label(RichText::new(keys).monospace().color(theme::accent()));
+                                ui.label(theme::muted(action));
+                                ui.end_row();
+                            }
+                        });
+                });
             });
         self.show_help = open;
     }
