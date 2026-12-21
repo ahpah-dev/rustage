@@ -52,8 +52,69 @@ struct ShortcutState {
     save: bool,
     open: bool,
     new: bool,
+    palette: bool,
     command: bool,
     shift: bool,
+}
+
+#[derive(Default)]
+struct CommandPaletteState {
+    query: String,
+    selected: usize,
+}
+
+struct SlideDragState {
+    from: usize,
+    drop_target: Option<usize>,
+    stopped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandId {
+    NewProject,
+    OpenProject,
+    SaveProject,
+    SaveProjectAs,
+    AddSlide,
+    DuplicateSlide,
+    DeleteSlide,
+    AddText,
+    AddRectangle,
+    AddEllipse,
+    DuplicateElement,
+    DeleteElement,
+    Undo,
+    Redo,
+    ModeEditor,
+    ModePresent,
+    ModePlay,
+    ExportVideo,
+    ToggleGrid,
+    ToggleSnap,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    Settings,
+}
+
+struct CommandItem {
+    id: CommandId,
+    label: &'static str,
+    group: &'static str,
+    shortcut: &'static str,
+    enabled: bool,
+}
+
+/// Indices of commands whose label or group contains `query` (case-insensitive).
+fn filter_command_indices(all: &[CommandItem], query: &str) -> Vec<usize> {
+    let query = query.to_lowercase();
+    all.iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item.label.to_lowercase().contains(&query) || item.group.to_lowercase().contains(&query)
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 #[derive(Clone)]
@@ -115,6 +176,12 @@ pub struct RustageApp {
     export_height: u32,
     export_fps: u32,
     export_quality: u8,
+    command_palette: Option<CommandPaletteState>,
+    slide_drag: Option<SlideDragState>,
+    /// Canvas zoom where 1.0 is fit-to-view.
+    zoom: f32,
+    /// Canvas pan offset in screen pixels (middle-mouse drag).
+    pan: egui::Vec2,
 }
 
 impl RustageApp {
@@ -172,6 +239,10 @@ impl RustageApp {
             export_height: 360,
             export_fps,
             export_quality: 80,
+            command_palette: None,
+            slide_drag: None,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
         }
     }
 
@@ -201,6 +272,10 @@ impl RustageApp {
         self.pending_action = None;
         self.pending_mode = None;
         self.close_approved = false;
+        self.command_palette = None;
+        self.slide_drag = None;
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
     }
 
     fn refresh_dirty(&mut self) {
@@ -452,10 +527,23 @@ impl RustageApp {
             save: input.key_pressed(egui::Key::S),
             open: input.key_pressed(egui::Key::O),
             new: input.key_pressed(egui::Key::N),
+            palette: input.key_pressed(egui::Key::K),
             command: input.modifiers.command,
             shift: input.modifiers.shift,
         });
 
+        if self.command_palette.is_some() {
+            // While the palette is open it owns the keyboard: Esc or Ctrl+K
+            // closes it, everything else is left to the palette window.
+            if keys.escape || (keys.command && keys.palette) {
+                self.command_palette = None;
+            }
+            return;
+        }
+        if keys.command && keys.palette {
+            self.command_palette = Some(CommandPaletteState::default());
+            return;
+        }
         if keys.escape && self.pending_action.is_some() {
             self.pending_action = None;
             self.close_approved = false;
@@ -473,7 +561,11 @@ impl RustageApp {
             return;
         }
         if keys.command && keys.save {
-            self.save_project(false);
+            if keys.shift {
+                self.save_project(true);
+            } else {
+                self.save_project(false);
+            }
             return;
         }
         if keys.command && keys.open {
@@ -619,6 +711,297 @@ impl RustageApp {
         }
     }
 
+    fn commands(&self) -> Vec<CommandItem> {
+        let has_element = self.selected_element.is_some();
+        let item = |id, label, group, shortcut, enabled| CommandItem {
+            id,
+            label,
+            group,
+            shortcut,
+            enabled,
+        };
+        vec![
+            item(
+                CommandId::NewProject,
+                "New project",
+                "Project",
+                "Ctrl+N",
+                true,
+            ),
+            item(
+                CommandId::OpenProject,
+                "Open project…",
+                "Project",
+                "Ctrl+O",
+                true,
+            ),
+            item(
+                CommandId::SaveProject,
+                "Save project",
+                "Project",
+                "Ctrl+S",
+                true,
+            ),
+            item(
+                CommandId::SaveProjectAs,
+                "Save project as…",
+                "Project",
+                "Ctrl+Shift+S",
+                true,
+            ),
+            item(CommandId::AddSlide, "Add slide", "Slide", "", true),
+            item(
+                CommandId::DuplicateSlide,
+                "Duplicate slide",
+                "Slide",
+                "",
+                true,
+            ),
+            item(
+                CommandId::DeleteSlide,
+                "Delete slide",
+                "Slide",
+                "",
+                self.project.slides.len() > 1,
+            ),
+            item(CommandId::AddText, "Add text element", "Element", "", true),
+            item(
+                CommandId::AddRectangle,
+                "Add rectangle",
+                "Element",
+                "",
+                true,
+            ),
+            item(CommandId::AddEllipse, "Add ellipse", "Element", "", true),
+            item(
+                CommandId::DuplicateElement,
+                "Duplicate element",
+                "Element",
+                "Ctrl+D",
+                has_element,
+            ),
+            item(
+                CommandId::DeleteElement,
+                "Delete element",
+                "Element",
+                "Del",
+                has_element,
+            ),
+            item(
+                CommandId::Undo,
+                "Undo",
+                "Edit",
+                "Ctrl+Z",
+                !self.undo_stack.is_empty(),
+            ),
+            item(
+                CommandId::Redo,
+                "Redo",
+                "Edit",
+                "Ctrl+Shift+Z",
+                !self.redo_stack.is_empty(),
+            ),
+            item(CommandId::ModeEditor, "Switch to editor", "Mode", "", true),
+            item(
+                CommandId::ModePresent,
+                "Present (full screen)",
+                "Mode",
+                "F5",
+                true,
+            ),
+            item(CommandId::ModePlay, "Play game level", "Mode", "F6", true),
+            item(CommandId::ExportVideo, "Export video…", "Project", "", true),
+            item(
+                CommandId::ToggleGrid,
+                "Toggle canvas grid",
+                "View",
+                "",
+                true,
+            ),
+            item(
+                CommandId::ToggleSnap,
+                "Toggle snap to grid",
+                "View",
+                "",
+                true,
+            ),
+            item(CommandId::ZoomIn, "Zoom in", "View", "", true),
+            item(CommandId::ZoomOut, "Zoom out", "View", "", true),
+            item(CommandId::ZoomFit, "Fit canvas to view", "View", "", true),
+            item(
+                CommandId::Settings,
+                "Settings & shortcuts…",
+                "Help",
+                "F1",
+                true,
+            ),
+        ]
+    }
+
+    fn run_command(&mut self, id: CommandId) {
+        match id {
+            CommandId::NewProject => self.request_new(),
+            CommandId::OpenProject => self.request_open(),
+            CommandId::SaveProject => self.save_project(false),
+            CommandId::SaveProjectAs => self.save_project(true),
+            CommandId::AddSlide => self.add_slide(),
+            CommandId::DuplicateSlide => self.duplicate_slide(self.selected_slide),
+            CommandId::DeleteSlide => {
+                if self.project.slides.len() > 1 {
+                    self.project.slides.remove(self.selected_slide);
+                    let last = self.project.slides.len() - 1;
+                    self.select_slide(self.selected_slide.min(last));
+                    self.dirty = true;
+                    self.status = "Deleted slide.".into();
+                }
+            }
+            CommandId::AddText => self.add_element(ElementKind::Text {
+                text: "Editable text".into(),
+                font_size: 42.0,
+                style: rustage::model::TextStyle::default(),
+            }),
+            CommandId::AddRectangle => self.add_element(ElementKind::Rectangle),
+            CommandId::AddEllipse => self.add_element(ElementKind::Ellipse),
+            CommandId::DuplicateElement => self.duplicate_selected_element(),
+            CommandId::DeleteElement => self.delete_selected_element(),
+            CommandId::Undo => self.undo(),
+            CommandId::Redo => self.redo(),
+            // Mode switches are deferred to the logic pass, same as toolbar.
+            CommandId::ModeEditor => self.pending_mode = Some(Mode::Editor),
+            CommandId::ModePresent => self.pending_mode = Some(Mode::Present),
+            CommandId::ModePlay => self.pending_mode = Some(Mode::Play),
+            CommandId::ExportVideo => self.show_export = true,
+            CommandId::ToggleGrid => self.show_grid = !self.show_grid,
+            CommandId::ToggleSnap => self.snap_to_grid = !self.snap_to_grid,
+            CommandId::ZoomIn => self.zoom = (self.zoom * 1.25).min(8.0),
+            CommandId::ZoomOut => self.zoom = (self.zoom / 1.25).max(0.25),
+            CommandId::ZoomFit => {
+                self.zoom = 1.0;
+                self.pan = egui::Vec2::ZERO;
+            }
+            CommandId::Settings => self.show_help = true,
+        }
+    }
+
+    fn command_palette_window(&mut self, ui: &mut Ui) {
+        let Some(state) = self.command_palette.take() else {
+            return;
+        };
+        let mut state = state;
+        let input_id = egui::Id::unique("command_palette_input");
+        let all = self.commands();
+        let filtered = filter_command_indices(&all, &state.query);
+        state.selected = state.selected.min(filtered.len().saturating_sub(1));
+
+        let (down, up, enter) = ui.input(|input| {
+            (
+                input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::Enter),
+            )
+        });
+        if down && !filtered.is_empty() {
+            state.selected = (state.selected + 1) % filtered.len();
+        }
+        if up && !filtered.is_empty() {
+            state.selected = (state.selected + filtered.len() - 1) % filtered.len();
+        }
+
+        let mut run = None;
+        egui::Window::new("command_palette")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_TOP, [0.0, 80.0])
+            .show(ui.ctx(), |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .id(input_id)
+                        .desired_width(460.0)
+                        .hint_text("Type a command…"),
+                );
+                // Keep keyboard focus in the search field while the palette is
+                // open: rows are not focusable, so this never steals focus
+                // from the list.
+                if ui.ctx().memory(|memory| memory.focused()) != Some(input_id) {
+                    edit.request_focus();
+                }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        let mut last_group = "";
+                        for (position, index) in filtered.iter().enumerate() {
+                            let item = &all[*index];
+                            if item.group != last_group {
+                                last_group = item.group;
+                                ui.label(theme::section_label(item.group));
+                            }
+                            let selected = position == state.selected;
+                            let (rect, response) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width().max(200.0), 26.0),
+                                Sense::click(),
+                            );
+                            if response.hovered() {
+                                state.selected = position;
+                            }
+                            let painter = ui.painter_at(rect);
+                            if selected {
+                                painter.rect_filled(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    theme::selected_fill(),
+                                );
+                            }
+                            let label_color = if item.enabled {
+                                if selected { theme::TEXT } else { theme::MUTED }
+                            } else {
+                                Color32::from_rgba_unmultiplied(
+                                    theme::MUTED.r(),
+                                    theme::MUTED.g(),
+                                    theme::MUTED.b(),
+                                    90,
+                                )
+                            };
+                            painter.text(
+                                rect.left_center() + Vec2::new(8.0, 0.0),
+                                Align2::LEFT_CENTER,
+                                item.label,
+                                FontId::proportional(13.0),
+                                label_color,
+                            );
+                            if !item.shortcut.is_empty() {
+                                painter.text(
+                                    rect.right_center() - Vec2::new(8.0, 0.0),
+                                    Align2::RIGHT_CENTER,
+                                    item.shortcut,
+                                    FontId::proportional(11.0),
+                                    theme::MUTED,
+                                );
+                            }
+                            if response.clicked() && item.enabled {
+                                run = Some(item.id);
+                            }
+                        }
+                        if filtered.is_empty() {
+                            ui.label(theme::muted("No matching commands."));
+                        }
+                    });
+            });
+        if enter
+            && !filtered.is_empty()
+            && let Some(index) = filtered.get(state.selected)
+            && all[*index].enabled
+        {
+            run = Some(all[*index].id);
+        }
+        if let Some(id) = run {
+            self.run_command(id);
+        } else {
+            self.command_palette = Some(state);
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut Ui) {
         let mut requested_mode = None;
         ui.horizontal(|ui| {
@@ -667,17 +1050,35 @@ impl RustageApp {
             ui.add_space(12.0);
             ui.separator();
             ui.add_space(4.0);
-            if theme::action_button(ui, "New").clicked() {
+            if theme::action_button(ui, "New")
+                .on_hover_text("New project (Ctrl+N)")
+                .clicked()
+            {
                 self.request_new();
             }
-            if theme::action_button(ui, "Open").clicked() {
+            if theme::action_button(ui, "Open")
+                .on_hover_text("Open project (Ctrl+O)")
+                .clicked()
+            {
                 self.request_open();
             }
-            if theme::action_button(ui, "Save").clicked() {
+            if theme::action_button(ui, "Save")
+                .on_hover_text("Save (Ctrl+S)")
+                .clicked()
+            {
                 self.save_project(false);
             }
-            if theme::action_button(ui, "Save as").clicked() {
+            if theme::action_button(ui, "Save as")
+                .on_hover_text("Save as… (Ctrl+Shift+S)")
+                .clicked()
+            {
                 self.save_project(true);
+            }
+            if theme::small_button(ui, "Ctrl K")
+                .on_hover_text("Command palette — search every action (Ctrl+K)")
+                .clicked()
+            {
+                self.command_palette = Some(CommandPaletteState::default());
             }
 
             ui.add_space(8.0);
@@ -830,6 +1231,47 @@ impl RustageApp {
             Delete(u64),
         }
 
+        let mut card_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let slide_context_menu =
+            |ui: &mut Ui, index: usize, len: usize, action: &mut Option<SlideAction>| {
+                if ui.button("Select").clicked() {
+                    *action = Some(SlideAction::Select(index));
+                    ui.close();
+                }
+                if ui.button("Duplicate").clicked() {
+                    *action = Some(SlideAction::Duplicate(index));
+                    ui.close();
+                }
+                if index > 0 && ui.button("Move up").clicked() {
+                    *action = Some(SlideAction::Move(index, index - 1));
+                    ui.close();
+                }
+                if index + 1 < len && ui.button("Move down").clicked() {
+                    *action = Some(SlideAction::Move(index, index + 1));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Delete").clicked() {
+                    *action = Some(SlideAction::Delete(index));
+                    ui.close();
+                }
+            };
+        let element_context_menu = |ui: &mut Ui, id: u64, action: &mut Option<ElementAction>| {
+            if ui.button("Select").clicked() {
+                *action = Some(ElementAction::Select(id));
+                ui.close();
+            }
+            if ui.button("Duplicate").clicked() {
+                *action = Some(ElementAction::Duplicate(id));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Delete").clicked() {
+                *action = Some(ElementAction::Delete(id));
+                ui.close();
+            }
+        };
+
         let mut slide_action = None;
         let mut element_action = None;
         ui.horizontal(|ui| {
@@ -855,7 +1297,8 @@ impl RustageApp {
             .id_salt("slides_scroll")
             .max_height(360.0)
             .show(ui, |ui| {
-                for index in 0..self.project.slides.len() {
+                let slide_count = self.project.slides.len();
+                for index in 0..slide_count {
                     let slide = self.project.slides[index].clone();
                     let selected = self.selected_slide == index;
                     let fill = if selected {
@@ -868,15 +1311,34 @@ impl RustageApp {
                     } else {
                         theme::BORDER
                     };
-                    egui::Frame::new()
+                    let card = egui::Frame::new()
                         .fill(fill)
                         .stroke(Stroke::new(1.0, border))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let (thumb_rect, thumb_response) =
-                                    ui.allocate_exact_size(Vec2::new(104.0, 59.0), Sense::click());
+                                // Drag grip: six dots signal "drag to reorder".
+                                let (grip_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(10.0, 59.0), Sense::hover());
+                                let grip_painter = ui.painter_at(grip_rect);
+                                for row in 0..3 {
+                                    for col in 0..2 {
+                                        grip_painter.circle_filled(
+                                            grip_rect.min
+                                                + Vec2::new(
+                                                    3.0 + col as f32 * 4.0,
+                                                    22.0 + row as f32 * 7.0,
+                                                ),
+                                            1.2,
+                                            theme::MUTED,
+                                        );
+                                    }
+                                }
+                                let (thumb_rect, thumb_response) = ui.allocate_exact_size(
+                                    Vec2::new(104.0, 59.0),
+                                    Sense::click_and_drag(),
+                                );
                                 let painter = ui.painter_at(thumb_rect);
                                 let view = CanvasView::new(
                                     thumb_rect,
@@ -921,6 +1383,18 @@ impl RustageApp {
                                 ));
                                 if thumb_response.clicked() {
                                     slide_action = Some(SlideAction::Select(index));
+                                }
+                                if thumb_response.drag_started() {
+                                    self.slide_drag = Some(SlideDragState {
+                                        from: index,
+                                        drop_target: None,
+                                        stopped: false,
+                                    });
+                                }
+                                if thumb_response.drag_stopped()
+                                    && let Some(drag) = &mut self.slide_drag
+                                {
+                                    drag.stopped = true;
                                 }
 
                                 ui.vertical(|ui| {
@@ -968,6 +1442,13 @@ impl RustageApp {
                                 });
                             });
                         });
+                    card_rects.push((index, card.response.rect));
+                    if card.response.container_secondary_clicked() {
+                        slide_action = Some(SlideAction::Select(index));
+                    }
+                    let _ = card.response.container_context_menu(|ui| {
+                        slide_context_menu(ui, index, slide_count, &mut slide_action);
+                    });
                     ui.add_space(4.0);
                 }
             });
@@ -1033,7 +1514,7 @@ impl RustageApp {
                     } else {
                         theme::BORDER
                     };
-                    egui::Frame::new()
+                    let row = egui::Frame::new()
                         .fill(fill)
                         .stroke(Stroke::new(1.0, border))
                         .corner_radius(CornerRadius::same(6))
@@ -1069,9 +1550,56 @@ impl RustageApp {
                                 });
                             });
                         });
+                    if row.response.container_secondary_clicked() {
+                        element_action = Some(ElementAction::Select(id));
+                    }
+                    let _ = row.response.container_context_menu(|ui| {
+                        element_context_menu(ui, id, &mut element_action);
+                    });
                     ui.add_space(2.0);
                 }
             });
+
+        // Drag-to-reorder: while a slide card is dragged, highlight the nearest
+        // card under the pointer and move the slide on drop.
+        if let Some(mut drag) = self.slide_drag.take() {
+            let pointer = ui.input(|input| input.pointer.hover_pos());
+            if let Some(pointer) = pointer {
+                let mut best: Option<(usize, f32)> = None;
+                for (index, rect) in &card_rects {
+                    let distance = (pointer.y - rect.center().y).abs();
+                    if best.is_none_or(|(_, current)| distance < current) {
+                        best = Some((*index, distance));
+                    }
+                }
+                drag.drop_target = best.map(|(index, _)| index);
+                if let Some(target) = drag.drop_target
+                    && let Some((_, rect)) = card_rects.iter().find(|(index, _)| *index == target)
+                {
+                    ui.painter().rect_stroke(
+                        rect.expand(1.0),
+                        CornerRadius::same(8),
+                        Stroke::new(2.0, theme::accent()),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+            }
+            if drag.stopped {
+                if let Some(to) = drag.drop_target
+                    && drag.from != to
+                {
+                    let slide = self.project.slides.remove(drag.from);
+                    let to = to.min(self.project.slides.len());
+                    self.project.slides.insert(to, slide);
+                    self.selected_slide = to.min(self.project.slides.len() - 1);
+                    self.dirty = true;
+                    self.status = format!("Moved slide to position {}.", to + 1);
+                }
+                // Drag finished: do not put the state back.
+            } else {
+                self.slide_drag = Some(drag);
+            }
+        }
 
         match slide_action {
             Some(SlideAction::Add) => self.add_slide(),
@@ -1831,6 +2359,15 @@ impl RustageApp {
                 },
             );
             ui.label(theme::muted(self.status.clone()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(theme::muted(format!(
+                    "Slide {} of {}   •   {} elements   •   Zoom {}%",
+                    self.selected_slide + 1,
+                    self.project.slides.len(),
+                    self.project.slides[self.selected_slide].elements.len(),
+                    (self.zoom * 100.0).round() as i32
+                )));
+            });
         });
     }
 
@@ -1849,7 +2386,7 @@ impl RustageApp {
                     .find(|element| element.id == id)
             })
             .map(|element| format!("Selected: {}", element.name))
-            .unwrap_or_else(|| "Click to select   •   Drag to move".into());
+            .unwrap_or_else(|| "Click to select   •   Drag to move   •   Scroll to zoom".into());
         let available_width = ui.available_width();
         let show_details = available_width >= 420.0;
         let show_hint = available_width >= 680.0;
@@ -1866,8 +2403,15 @@ impl RustageApp {
         });
         ui.add_space(8.0);
 
-        let (response, painter, view) =
-            allocate_canvas(ui, self.project.width, self.project.height);
+        let available = ui.available_rect_before_wrap();
+        let (response, painter) = ui.allocate_painter(available.size(), Sense::click_and_drag());
+        let view = CanvasView::new_zoomed(
+            response.rect,
+            self.project.width,
+            self.project.height,
+            self.zoom,
+            self.pan,
+        );
         paint_canvas_backdrop(&painter, response.rect, self.show_grid);
         paint_slide_shadow(&painter, view.rect);
         draw_slide(
@@ -1879,6 +2423,120 @@ impl RustageApp {
         );
         paint_slide_border(&painter, view.rect);
         self.handle_canvas_input(&response, view);
+        self.handle_canvas_zoom(&response, view, available);
+        self.canvas_zoom_controls(ui, &response);
+    }
+
+    /// Mouse-wheel zoom toward the cursor and middle-mouse drag panning for
+    /// the editor canvas. Other modes keep the simple fit-to-view.
+    fn handle_canvas_zoom(
+        &mut self,
+        response: &egui::Response,
+        view: CanvasView,
+        available: egui::Rect,
+    ) {
+        let ctx = response.ctx.clone();
+        let hover_pos = ctx.input(|input| input.pointer.hover_pos());
+        let Some(pointer) = hover_pos else {
+            return;
+        };
+        if !response.rect.contains(pointer) {
+            return;
+        }
+        let (scroll, middle_down, delta, command) = ctx.input(|input| {
+            (
+                input.smooth_scroll_delta.y,
+                input.pointer.button_down(egui::PointerButton::Middle),
+                input.pointer.delta(),
+                input.modifiers.command,
+            )
+        });
+        if middle_down && delta != egui::Vec2::ZERO {
+            self.pan += delta;
+        }
+        // Ctrl/Cmd+scroll is left to egui's built-in UI zoom.
+        if scroll != 0.0 && !command {
+            let factor = (1.0 + scroll * 0.0015).clamp(0.5, 2.0);
+            let new_zoom = (self.zoom * factor).clamp(0.25, 8.0);
+            if (new_zoom - self.zoom).abs() > f32::EPSILON {
+                // Keep the model point under the cursor fixed on screen.
+                let model = view.model_point(pointer);
+                let fit = (available.width() / self.project.width.max(1) as f32)
+                    .min(available.height() / self.project.height.max(1) as f32)
+                    .max(0.0001);
+                let new_scale = fit * new_zoom;
+                let new_size = egui::Vec2::new(
+                    self.project.width.max(1) as f32 * new_scale,
+                    self.project.height.max(1) as f32 * new_scale,
+                );
+                let new_min = pointer - egui::Vec2::new(model.x * new_scale, model.y * new_scale);
+                let new_center = new_min + new_size / 2.0;
+                self.pan = new_center - available.center();
+                self.zoom = new_zoom;
+            }
+        }
+    }
+
+    /// Floating zoom controls in the canvas's bottom-right corner.
+    fn canvas_zoom_controls(&mut self, ui: &mut Ui, canvas: &egui::Response) {
+        enum ZoomAction {
+            Out,
+            In,
+            Fit,
+        }
+        let height = 28.0;
+        let overlay = egui::Rect::from_min_size(
+            canvas.rect.right_bottom() - Vec2::new(202.0, height + 14.0),
+            Vec2::new(188.0, height),
+        );
+        let painter = ui.painter_at(overlay);
+        painter.rect_filled(overlay, CornerRadius::same(8), theme::SURFACE);
+        painter.rect_stroke(
+            overlay,
+            CornerRadius::same(8),
+            Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Outside,
+        );
+        let percent = format!("{}%", (self.zoom * 100.0).round() as i32);
+        let cells: [(&str, &str, ZoomAction); 4] = [
+            ("−", "Zoom out (mouse wheel)", ZoomAction::Out),
+            (percent.as_str(), "Reset zoom to fit", ZoomAction::Fit),
+            ("+", "Zoom in (mouse wheel)", ZoomAction::In),
+            ("Fit", "Fit canvas to view", ZoomAction::Fit),
+        ];
+        let cell_width = overlay.width() / 4.0;
+        for (index, (label, tooltip, action)) in cells.iter().enumerate() {
+            let cell = egui::Rect::from_min_size(
+                overlay.min + Vec2::new(index as f32 * cell_width, 0.0),
+                Vec2::new(cell_width, height),
+            );
+            let response = ui.interact(
+                cell,
+                ui.scope_id().with("zoom_control").with(index),
+                Sense::click(),
+            );
+            if response.hovered() {
+                painter.rect_filled(cell, CornerRadius::same(6), theme::SURFACE_HOVER);
+            }
+            painter.text(
+                cell.center(),
+                Align2::CENTER_CENTER,
+                *label,
+                FontId::proportional(11.5),
+                theme::TEXT,
+            );
+            if response.clicked() {
+                match action {
+                    ZoomAction::Out => self.zoom = (self.zoom / 1.25).max(0.25),
+                    ZoomAction::In => self.zoom = (self.zoom * 1.25).min(8.0),
+                    ZoomAction::Fit => {
+                        self.zoom = 1.0;
+                        self.pan = egui::Vec2::ZERO;
+                    }
+                }
+            }
+            response.on_hover_text(*tooltip);
+        }
     }
 
     fn handle_canvas_input(&mut self, response: &egui::Response, view: CanvasView) {
@@ -2300,7 +2958,9 @@ impl RustageApp {
                         .show(ui, |ui| {
                             for (keys, action) in [
                                 ("F1", "Show or hide this panel"),
+                                ("Ctrl/Cmd+K", "Command palette: search every action"),
                                 ("Ctrl/Cmd+S", "Save project"),
+                                ("Ctrl/Cmd+Shift+S", "Save project as…"),
                                 ("Ctrl/Cmd+O", "Open project"),
                                 ("Ctrl/Cmd+N", "New project"),
                                 ("Ctrl/Cmd+Z", "Undo"),
@@ -2316,6 +2976,29 @@ impl RustageApp {
                                 ("R", "Reset while playing"),
                             ] {
                                 ui.label(RichText::new(keys).monospace().color(theme::accent()));
+                                ui.label(theme::muted(action));
+                                ui.end_row();
+                            }
+                        });
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // --- Mouse ---
+                    ui.label(theme::heading("Mouse"));
+                    ui.add_space(4.0);
+                    egui::Grid::new("mouse_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 4.0])
+                        .show(ui, |ui| {
+                            for (gesture, action) in [
+                                ("Scroll wheel over canvas", "Zoom toward the cursor"),
+                                ("Middle-drag on canvas", "Pan the canvas"),
+                                ("Right-click slide or element", "Context menu"),
+                                ("Drag slide thumbnail", "Reorder slides"),
+                            ] {
+                                ui.label(RichText::new(gesture).monospace().color(theme::accent()));
                                 ui.label(theme::muted(action));
                                 ui.end_row();
                             }
@@ -2408,6 +3091,7 @@ impl eframe::App for RustageApp {
         let before = (self.mode == Mode::Editor).then(|| self.project.clone());
         self.ui_inner(ui, frame);
         self.help_window(ui);
+        self.command_palette_window(ui);
         self.pending_action_ui(ui);
         if let Some(before) = before {
             let continuous_after = self.continuous_id(ui.ctx());
@@ -2624,6 +3308,67 @@ mod tests {
 
     fn test_app(project: Project) -> RustageApp {
         RustageApp::with_source(Some(project), None)
+    }
+
+    #[test]
+    fn command_palette_filters_by_label_group_and_empty_query() {
+        let app = test_app(Project::demo());
+        let all = app.commands();
+
+        let all_indices = filter_command_indices(&all, "");
+        assert_eq!(all_indices.len(), all.len());
+
+        let zoom: Vec<CommandId> = filter_command_indices(&all, "zoom")
+            .into_iter()
+            .map(|index| all[index].id)
+            .collect();
+        assert_eq!(zoom, vec![CommandId::ZoomIn, CommandId::ZoomOut]);
+
+        let view: Vec<CommandId> = filter_command_indices(&all, "VIEW")
+            .into_iter()
+            .map(|index| all[index].id)
+            .collect();
+        assert!(view.contains(&CommandId::ToggleGrid));
+        assert!(view.contains(&CommandId::ZoomFit));
+        assert!(!view.contains(&CommandId::SaveProject));
+
+        assert!(filter_command_indices(&all, "no-such-command").is_empty());
+    }
+
+    #[test]
+    fn command_runner_edits_project_and_view_state() {
+        let mut app = test_app(Project::demo());
+        let slides_before = app.project.slides.len();
+
+        app.run_command(CommandId::AddSlide);
+        assert_eq!(app.project.slides.len(), slides_before + 1);
+        assert!(app.dirty);
+
+        app.run_command(CommandId::DeleteSlide);
+        assert_eq!(app.project.slides.len(), slides_before);
+
+        app.run_command(CommandId::ZoomIn);
+        assert!(app.zoom > 1.0);
+        app.run_command(CommandId::ZoomOut);
+        app.run_command(CommandId::ZoomOut);
+        assert!(app.zoom < 1.0);
+        app.run_command(CommandId::ZoomFit);
+        assert_eq!(app.zoom, 1.0);
+        assert_eq!(app.pan, egui::Vec2::ZERO);
+
+        let grid = app.show_grid;
+        app.run_command(CommandId::ToggleGrid);
+        assert_eq!(app.show_grid, !grid);
+
+        app.run_command(CommandId::ModePresent);
+        assert_eq!(app.pending_mode, Some(Mode::Present));
+
+        // DeleteSlide must keep at least one slide.
+        while app.project.slides.len() > 1 {
+            app.run_command(CommandId::DeleteSlide);
+        }
+        app.run_command(CommandId::DeleteSlide);
+        assert_eq!(app.project.slides.len(), 1);
     }
 
     #[test]
