@@ -16,14 +16,34 @@ pub struct CanvasView {
 
 impl CanvasView {
     pub fn new(available: Rect, logical_width: u32, logical_height: u32) -> Self {
+        Self::new_zoomed(
+            available,
+            logical_width,
+            logical_height,
+            1.0,
+            EguiVec2::ZERO,
+        )
+    }
+
+    /// Fit-to-view scale multiplied by `zoom`, with the view center offset by
+    /// `pan` (screen pixels). Used by the editor canvas for wheel zoom and
+    /// middle-mouse panning; thumbnails and present/play keep `new`.
+    pub fn new_zoomed(
+        available: Rect,
+        logical_width: u32,
+        logical_height: u32,
+        zoom: f32,
+        pan: EguiVec2,
+    ) -> Self {
         let width = logical_width.max(1) as f32;
         let height = logical_height.max(1) as f32;
-        let scale = (available.width() / width)
+        let fit = (available.width() / width)
             .min(available.height() / height)
             .max(0.0001);
+        let scale = (fit * zoom).max(0.0001);
         let size = EguiVec2::new(width * scale, height * scale);
         Self {
-            rect: Rect::from_center_size(available.center(), size),
+            rect: Rect::from_center_size(available.center() + pan, size),
             scale,
         }
     }
