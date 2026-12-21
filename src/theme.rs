@@ -375,8 +375,10 @@ pub fn apply(ctx: &egui::Context) {
         ctx.set_theme(egui::Theme::Dark);
     }
 
-    // Apply UI scale via pixels_per_point
-    ctx.set_pixels_per_point(s.ui_scale);
+    // Apply UI scale as a multiplier on the native display scaling.
+    // (set_pixels_per_point would override the OS scaling entirely, which
+    // squishes fixed-width panels on HiDPI displays.)
+    ctx.set_zoom_factor(s.ui_scale);
 
     let mut style = (*ctx.global_style()).clone();
     if s.light_mode {
