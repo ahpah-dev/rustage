@@ -87,6 +87,8 @@ pub struct RustageApp {
     playing: bool,
     playhead: f32,
     presentation_time: f32,
+    /// 0..1 fade-in progress when a slide appears in present mode.
+    present_fade: f32,
     game: Option<GameWorld>,
     game_accumulator: f32,
     drag: Option<DragState>,
@@ -99,6 +101,7 @@ pub struct RustageApp {
     coalescing_drag: bool,
     suppress_history: bool,
     pending_action: Option<PendingAction>,
+    pending_mode: Option<Mode>,
     close_approved: bool,
     show_help: bool,
     accent: theme::Accent,
@@ -140,6 +143,7 @@ impl RustageApp {
             playing: false,
             playhead: 0.0,
             presentation_time: 0.0,
+            present_fade: 1.0,
             game: None,
             game_accumulator: 0.0,
             drag: None,
@@ -152,6 +156,7 @@ impl RustageApp {
             coalescing_drag: false,
             suppress_history: false,
             pending_action: None,
+            pending_mode: None,
             close_approved: false,
             show_help: false,
             accent: theme::Accent::Teal,
@@ -193,6 +198,7 @@ impl RustageApp {
         self.coalescing_drag = false;
         self.suppress_history = true;
         self.pending_action = None;
+        self.pending_mode = None;
         self.close_approved = false;
     }
 
@@ -370,6 +376,7 @@ impl RustageApp {
             }
             Mode::Present => {
                 self.presentation_time = 0.0;
+                self.present_fade = 0.0;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
             }
             Mode::Play => {
@@ -407,6 +414,7 @@ impl RustageApp {
             if self.selected_slide + 1 < self.project.slides.len() {
                 self.selected_slide += 1;
                 self.presentation_time = 0.0;
+                self.present_fade = 0.0;
             } else {
                 self.status = "Presentation finished.".into();
                 self.set_mode(ctx, Mode::Editor);
@@ -414,8 +422,10 @@ impl RustageApp {
         } else if self.selected_slide > 0 {
             self.selected_slide -= 1;
             self.presentation_time = 0.0;
+            self.present_fade = 0.0;
         } else {
             self.presentation_time = 0.0;
+            self.present_fade = 0.0;
         }
         self.selected_element = None;
         self.selected_keyframe = None;
@@ -528,6 +538,11 @@ impl RustageApp {
     }
 
     fn logic_tick(&mut self, ctx: &egui::Context) {
+        // Apply mode switches requested from toolbar buttons. These are
+        // deferred from the UI pass so self.mode never changes mid-ui_inner.
+        if let Some(mode) = self.pending_mode.take() {
+            self.set_mode(ctx, mode);
+        }
         self.refresh_dirty();
         self.poll_export();
         self.handle_shortcuts(ctx);
@@ -542,6 +557,7 @@ impl RustageApp {
             }
             Mode::Present => {
                 self.presentation_time += dt;
+                self.present_fade = (self.present_fade + dt / 0.35).min(1.0);
                 let duration = self.project.slides[self.selected_slide].duration.max(0.001);
                 if self.presentation_time >= duration {
                     self.advance_presentation(ctx, true);
@@ -607,7 +623,18 @@ impl RustageApp {
         ui.horizontal(|ui| {
             let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
             let painter = ui.painter_at(logo_rect);
+            // Glossy logo tile: accent base, lighter top gloss, soft glow.
+            painter.rect_filled(
+                logo_rect.expand(3.0),
+                CornerRadius::same(13),
+                theme::accent().linear_multiply(0.18),
+            );
             painter.rect_filled(logo_rect, CornerRadius::same(10), theme::accent());
+            let gloss = Rect::from_min_size(
+                logo_rect.min + Vec2::new(2.0, 2.0),
+                Vec2::new(logo_rect.width() - 4.0, logo_rect.height() * 0.42),
+            );
+            painter.rect_filled(gloss, CornerRadius::same(8), Color32::from_white_alpha(38));
             painter.text(
                 logo_rect.center(),
                 Align2::CENTER_CENTER,
@@ -617,12 +644,20 @@ impl RustageApp {
             );
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(
-                    RichText::new("RUSTAGE")
-                        .size(18.0)
-                        .strong()
-                        .color(theme::TEXT),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("RUSTAGE")
+                            .size(18.0)
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    ui.label(
+                        RichText::new(env!("CARGO_PKG_VERSION"))
+                            .size(9.0)
+                            .strong()
+                            .color(theme::accent()),
+                    );
+                });
                 ui.label(
                     RichText::new("PRESENTATION STUDIO")
                         .size(9.0)
@@ -696,8 +731,10 @@ impl RustageApp {
             });
         });
         if let Some(mode) = requested_mode {
-            let ctx = ui.ctx().clone();
-            self.set_mode(&ctx, mode);
+            // Defer the switch to the logic pass: changing self.mode here would
+            // mutate it mid-ui_inner, after the Present early-return check has
+            // already run, and the central panel match would hit Present.
+            self.pending_mode = Some(mode);
         }
     }
 
@@ -824,7 +861,7 @@ impl RustageApp {
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("slides_scroll")
-            .max_height(268.0)
+            .max_height(360.0)
             .show(ui, |ui| {
                 for index in 0..self.project.slides.len() {
                     let slide = self.project.slides[index].clone();
@@ -847,7 +884,7 @@ impl RustageApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let (thumb_rect, thumb_response) =
-                                    ui.allocate_exact_size(Vec2::new(68.0, 40.0), Sense::click());
+                                    ui.allocate_exact_size(Vec2::new(104.0, 59.0), Sense::click());
                                 let painter = ui.painter_at(thumb_rect);
                                 let view = CanvasView::new(
                                     thumb_rect,
@@ -855,10 +892,39 @@ impl RustageApp {
                                     self.project.height,
                                 );
                                 draw_slide(&painter, view, &slide, 0.0, None);
+                                // Slide number badge over the preview.
+                                let badge = Rect::from_min_size(
+                                    thumb_rect.min + Vec2::splat(3.0),
+                                    Vec2::new(18.0, 14.0),
+                                );
+                                painter.rect_filled(
+                                    badge,
+                                    CornerRadius::same(4),
+                                    if selected {
+                                        theme::accent()
+                                    } else {
+                                        Color32::from_black_alpha(160)
+                                    },
+                                );
+                                painter.text(
+                                    badge.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("{:02}", index + 1),
+                                    FontId::proportional(9.0),
+                                    if selected { theme::APP_BG } else { theme::TEXT },
+                                );
+                                let stroke_color = if thumb_response.hovered() || selected {
+                                    theme::accent()
+                                } else {
+                                    theme::BORDER
+                                };
                                 painter.add(egui::Shape::rect_stroke(
                                     thumb_rect,
                                     CornerRadius::same(3),
-                                    Stroke::new(1.0, theme::BORDER),
+                                    Stroke::new(
+                                        if thumb_response.hovered() { 1.5 } else { 1.0 },
+                                        stroke_color,
+                                    ),
                                     egui::StrokeKind::Inside,
                                 ));
                                 if thumb_response.clicked() {
@@ -869,13 +935,7 @@ impl RustageApp {
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     let name_response = ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!(
-                                                "{:02}  {}",
-                                                index + 1,
-                                                slide.name
-                                            ))
-                                            .strong()
-                                            .color(
+                                            RichText::new(slide.name.clone()).strong().color(
                                                 if selected { theme::TEXT } else { theme::MUTED },
                                             ),
                                         )
@@ -1120,6 +1180,7 @@ impl RustageApp {
                 kind,
                 color,
                 transform,
+                corner_radius: 0.0,
                 keyframes: Vec::new(),
                 body: None,
             });
@@ -1427,6 +1488,22 @@ impl RustageApp {
                         );
 
                         ui.add_space(4.0);
+                    }
+                    if matches!(&element.kind, ElementKind::Rectangle) {
+                        let max_radius = (element
+                            .transform
+                            .width
+                            .abs()
+                            .min(element.transform.height.abs())
+                            * 0.5)
+                            .max(0.0);
+                        changed |= drag_value(
+                            ui,
+                            "Corner radius",
+                            &mut element.corner_radius,
+                            0.0..=max_radius.max(200.0),
+                            1.0,
+                        );
                     }
                     changed |= color_editor(ui, "Color", &mut element.color);
 
@@ -1890,6 +1967,15 @@ impl RustageApp {
             self.presentation_time,
             None,
         );
+        // Fade the incoming slide in from black for a smooth transition.
+        if self.present_fade < 1.0 {
+            let alpha = ((1.0 - self.present_fade).clamp(0.0, 1.0) * 255.0) as u8;
+            painter.rect_filled(
+                response.rect,
+                CornerRadius::ZERO,
+                Color32::from_black_alpha(alpha),
+            );
+        }
     }
 
     fn export_window(&mut self, ui: &mut Ui) {
@@ -2043,7 +2129,9 @@ impl RustageApp {
             .show(ui, |ui| match self.mode {
                 Mode::Editor => self.editor_canvas(ui),
                 Mode::Play => self.play_canvas(ui),
-                Mode::Present => unreachable!(),
+                // Defensive fallback: present mode is normally handled by the
+                // early return above, but never panic on an unexpected mode.
+                Mode::Present => self.present_canvas(ui),
             });
         self.export_window(ui);
     }

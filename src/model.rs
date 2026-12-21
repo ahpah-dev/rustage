@@ -448,6 +448,9 @@ pub struct Element {
     pub kind: ElementKind,
     pub color: Color,
     pub transform: Transform,
+    /// Corner radius in logical pixels for rectangle elements (0 = sharp).
+    #[serde(default)]
+    pub corner_radius: f32,
     #[serde(default)]
     pub keyframes: Vec<Keyframe>,
     #[serde(default)]
@@ -468,9 +471,15 @@ impl Element {
             kind,
             color,
             transform,
+            corner_radius: 0.0,
             keyframes: Vec::new(),
             body: None,
         }
+    }
+
+    pub fn with_corner_radius(mut self, radius: f32) -> Self {
+        self.corner_radius = radius;
+        self
     }
 
     pub fn text(
@@ -713,6 +722,7 @@ impl Project {
                     ),
                 ]),
                 Element::rectangle(104, "Accent rule", Color::rgb(110, 231, 213), welcome_rule)
+                    .with_corner_radius(6.0)
                     .with_keyframes(vec![
                         Keyframe::new(
                             0.8,
@@ -763,6 +773,7 @@ impl Project {
                     Transform::new(66.0, 118.0, 980.0, 38.0),
                 ),
                 Element::rectangle(203, "Eased cube", Color::rgb(255, 159, 92), moving_cube)
+                    .with_corner_radius(14.0)
                     .with_keyframes(vec![
                         Keyframe::new(0.0, moving_cube, Easing::SmoothStep),
                         Keyframe::new(
@@ -851,6 +862,7 @@ impl Project {
                     Color::rgb(65, 85, 110),
                     Transform::new(260.0, 520.0, 260.0, 32.0),
                 )
+                .with_corner_radius(12.0)
                 .with_body(GameBody::static_solid()),
                 Element::rectangle(
                     312,
@@ -858,6 +870,7 @@ impl Project {
                     Color::rgb(65, 85, 110),
                     Transform::new(620.0, 410.0, 240.0, 32.0),
                 )
+                .with_corner_radius(12.0)
                 .with_body(GameBody::static_solid()),
                 Element::rectangle(
                     313,
@@ -865,6 +878,7 @@ impl Project {
                     Color::rgb(65, 85, 110),
                     Transform::new(980.0, 300.0, 220.0, 32.0),
                 )
+                .with_corner_radius(12.0)
                 .with_body(GameBody::static_solid()),
                 Element::rectangle(
                     320,
@@ -872,6 +886,7 @@ impl Project {
                     Color::rgb(110, 231, 213),
                     Transform::new(80.0, 590.0, 44.0, 50.0),
                 )
+                .with_corner_radius(14.0)
                 .with_body(GameBody::player()),
                 Element::rectangle(
                     321,
@@ -879,6 +894,7 @@ impl Project {
                     Color::rgb(255, 159, 92),
                     Transform::new(700.0, 340.0, 44.0, 44.0),
                 )
+                .with_corner_radius(10.0)
                 .with_body(GameBody {
                     restitution: 0.15,
                     ..GameBody::new()
@@ -1022,6 +1038,14 @@ impl Project {
                 }
                 let element_path = format!("{slide_path}.elements[{element_index}]");
                 validate_transform(&element.transform, &format!("{element_path}.transform"))?;
+                ensure_finite(
+                    element.corner_radius,
+                    &format!("{element_path}.corner_radius"),
+                )?;
+                ensure_nonnegative(
+                    element.corner_radius,
+                    &format!("{element_path}.corner_radius"),
+                )?;
                 if let ElementKind::Text {
                     font_size, style, ..
                 } = &element.kind
