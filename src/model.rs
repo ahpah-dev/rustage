@@ -246,10 +246,140 @@ impl Keyframe {
     }
 }
 
+/// Font family available for text elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FontFamily {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+    Rounded,
+    Custom,
+}
+
+impl FontFamily {
+    pub const ALL: [Self; 5] = [
+        Self::Sans,
+        Self::Serif,
+        Self::Mono,
+        Self::Rounded,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sans => "Sans",
+            Self::Serif => "Serif",
+            Self::Mono => "Mono",
+            Self::Rounded => "Rounded",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+/// Font weight for text elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FontWeight {
+    Light,
+    #[default]
+    Regular,
+    Medium,
+    Bold,
+    Black,
+}
+
+impl FontWeight {
+    pub const ALL: [Self; 5] = [
+        Self::Light,
+        Self::Regular,
+        Self::Medium,
+        Self::Bold,
+        Self::Black,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Regular => "Regular",
+            Self::Medium => "Medium",
+            Self::Bold => "Bold",
+            Self::Black => "Black",
+        }
+    }
+}
+
+/// Horizontal text alignment within the element's bounding box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Center, Self::Right];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Center => "Center",
+            Self::Right => "Right",
+        }
+    }
+}
+
+/// Text styling properties shared by all text elements.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextStyle {
+    #[serde(default)]
+    pub font_family: FontFamily,
+    #[serde(default)]
+    pub font_weight: FontWeight,
+    #[serde(default)]
+    pub align: TextAlign,
+    #[serde(default = "default_line_spacing")]
+    pub line_spacing: f32,
+    #[serde(default)]
+    pub letter_spacing: f32,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    /// Name of a custom font loaded by the user (only used when
+    /// `font_family == FontFamily::Custom`).
+    #[serde(default)]
+    pub custom_font_name: String,
+}
+
+fn default_line_spacing() -> f32 {
+    1.2
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font_family: FontFamily::Sans,
+            font_weight: FontWeight::Regular,
+            align: TextAlign::Left,
+            line_spacing: 1.2,
+            letter_spacing: 0.0,
+            italic: false,
+            underline: false,
+            custom_font_name: String::new(),
+        }
+    }
+}
+
 /// The renderable content of an element.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ElementKind {
-    Text { text: String, font_size: f32 },
+    Text {
+        text: String,
+        font_size: f32,
+        #[serde(default)]
+        style: TextStyle,
+    },
     Rectangle,
     Ellipse,
 }
@@ -357,6 +487,29 @@ impl Element {
             ElementKind::Text {
                 text: text.into(),
                 font_size,
+                style: TextStyle::default(),
+            },
+            color,
+            transform,
+        )
+    }
+
+    pub fn text_with_style(
+        id: u64,
+        name: impl Into<String>,
+        text: impl Into<String>,
+        font_size: f32,
+        style: TextStyle,
+        color: Color,
+        transform: Transform,
+    ) -> Self {
+        Self::new(
+            id,
+            name,
+            ElementKind::Text {
+                text: text.into(),
+                font_size,
+                style,
             },
             color,
             transform,
@@ -869,8 +1022,23 @@ impl Project {
                 }
                 let element_path = format!("{slide_path}.elements[{element_index}]");
                 validate_transform(&element.transform, &format!("{element_path}.transform"))?;
-                if let ElementKind::Text { font_size, .. } = &element.kind {
+                if let ElementKind::Text {
+                    font_size, style, ..
+                } = &element.kind
+                {
                     ensure_positive(*font_size, &format!("{element_path}.kind.font_size"))?;
+                    ensure_positive(
+                        style.line_spacing,
+                        &format!("{element_path}.kind.style.line_spacing"),
+                    )?;
+                    ensure_finite(
+                        style.line_spacing,
+                        &format!("{element_path}.kind.style.line_spacing"),
+                    )?;
+                    ensure_finite(
+                        style.letter_spacing,
+                        &format!("{element_path}.kind.style.letter_spacing"),
+                    )?;
                 }
 
                 let mut previous_time = None;

@@ -130,9 +130,14 @@ fn draw_kind(kind: &ElementKind) -> DrawKind<'_> {
     match kind {
         ElementKind::Rectangle => DrawKind::Rectangle,
         ElementKind::Ellipse => DrawKind::Ellipse,
-        ElementKind::Text { text, font_size } => DrawKind::Text {
+        ElementKind::Text {
+            text,
+            font_size,
+            style,
+        } => DrawKind::Text {
             text,
             font_size: f64::from(*font_size),
+            line_spacing: f64::from(style.line_spacing),
         },
     }
 }
@@ -183,7 +188,11 @@ impl From<&Transform> for Geometry {
 enum DrawKind<'a> {
     Rectangle,
     Ellipse,
-    Text { text: &'a str, font_size: f64 },
+    Text {
+        text: &'a str,
+        font_size: f64,
+        line_spacing: f64,
+    },
 }
 
 fn validate_output_dimensions(width: u32, height: u32) -> Result<(), RenderError> {
@@ -322,12 +331,12 @@ struct TextMetrics {
     height: f64,
 }
 
-fn text_metrics(text: &str, font_size: f64) -> Option<TextMetrics> {
+fn text_metrics(text: &str, font_size: f64, line_spacing: f64) -> Option<TextMetrics> {
     if !font_size.is_finite() || font_size <= 0.0 {
         return None;
     }
     let scale = font_size / 7.0;
-    let line_height = scale * 8.0;
+    let line_height = scale * 8.0 * line_spacing.max(0.5);
     if !scale.is_finite() || !line_height.is_finite() || scale <= 0.0 || line_height <= 0.0 {
         return None;
     }
@@ -378,7 +387,12 @@ fn draw_element(
     };
 
     let metrics = match kind {
-        DrawKind::Text { text, font_size } => text_metrics(text, font_size),
+        DrawKind::Text {
+            text,
+            font_size,
+            line_spacing,
+            ..
+        } => text_metrics(text, font_size, line_spacing),
         _ => None,
     };
     if matches!(kind, DrawKind::Text { .. }) && metrics.is_none() {
@@ -908,19 +922,19 @@ mod tests {
 
     #[test]
     fn text_renders_bitmap_pixels_and_newlines() {
-        let metrics = text_metrics("A\nA", 7.0).unwrap();
+        let metrics = text_metrics("A\nA", 7.0, 1.2).unwrap();
         assert_eq!(metrics.scale, 1.0);
-        assert_eq!(metrics.line_height, 8.0);
+        assert_eq!(metrics.line_height, 9.6);
         assert_eq!(metrics.line_count, 2);
         assert!(text_pixel("A\nA", metrics, 1.5, 0.5));
         assert!(!text_pixel("A\nA", metrics, 0.5, 0.5));
         assert!(!text_pixel("A\nA", metrics, 1.5, 7.5));
-        assert!(text_pixel("A\nA", metrics, 1.5, 8.5));
+        assert!(text_pixel("A\nA", metrics, 1.5, 10.1));
         assert!(text_pixel(
             "A\r\nA",
-            text_metrics("A\r\nA", 7.0).unwrap(),
+            text_metrics("A\r\nA", 7.0, 1.2).unwrap(),
             1.5,
-            8.5
+            10.1
         ));
     }
 
@@ -934,6 +948,7 @@ mod tests {
             DrawKind::Text {
                 text: "a",
                 font_size: 7.0,
+                line_spacing: 1.2,
             },
             RED,
             geometry(0.0, 0.0, 5.0, 7.0),
@@ -945,14 +960,19 @@ mod tests {
 
     #[test]
     fn invalid_text_metrics_are_rejected() {
-        assert!(text_metrics("A", 0.0).is_none());
-        assert!(text_metrics("A", -1.0).is_none());
-        assert!(text_metrics("A", f64::NAN).is_none());
-        assert!(text_metrics("A", f64::INFINITY).is_none());
-        assert!(!text_pixel("A", text_metrics("A", 7.0).unwrap(), -1.0, 0.0));
+        assert!(text_metrics("A", 0.0, 1.2).is_none());
+        assert!(text_metrics("A", -1.0, 1.2).is_none());
+        assert!(text_metrics("A", f64::NAN, 1.2).is_none());
+        assert!(text_metrics("A", f64::INFINITY, 1.2).is_none());
         assert!(!text_pixel(
             "A",
-            text_metrics("A", 7.0).unwrap(),
+            text_metrics("A", 7.0, 1.2).unwrap(),
+            -1.0,
+            0.0
+        ));
+        assert!(!text_pixel(
+            "A",
+            text_metrics("A", 7.0, 1.2).unwrap(),
             0.0,
             100.0
         ));
