@@ -451,6 +451,9 @@ pub struct Element {
     /// Corner radius in logical pixels for rectangle elements (0 = sharp).
     #[serde(default)]
     pub corner_radius: f32,
+    /// Draw a soft drop shadow under shape elements.
+    #[serde(default)]
+    pub shadow: bool,
     #[serde(default)]
     pub keyframes: Vec<Keyframe>,
     #[serde(default)]
@@ -472,6 +475,7 @@ impl Element {
             color,
             transform,
             corner_radius: 0.0,
+            shadow: false,
             keyframes: Vec::new(),
             body: None,
         }
@@ -479,6 +483,11 @@ impl Element {
 
     pub fn with_corner_radius(mut self, radius: f32) -> Self {
         self.corner_radius = radius;
+        self
+    }
+
+    pub fn with_shadow(mut self, on: bool) -> Self {
+        self.shadow = on;
         self
     }
 
@@ -774,6 +783,7 @@ impl Project {
                 ),
                 Element::rectangle(203, "Eased cube", Color::rgb(255, 159, 92), moving_cube)
                     .with_corner_radius(14.0)
+                    .with_shadow(true)
                     .with_keyframes(vec![
                         Keyframe::new(0.0, moving_cube, Easing::SmoothStep),
                         Keyframe::new(
@@ -863,6 +873,7 @@ impl Project {
                     Transform::new(260.0, 520.0, 260.0, 32.0),
                 )
                 .with_corner_radius(12.0)
+                .with_shadow(true)
                 .with_body(GameBody::static_solid()),
                 Element::rectangle(
                     312,
@@ -871,6 +882,7 @@ impl Project {
                     Transform::new(620.0, 410.0, 240.0, 32.0),
                 )
                 .with_corner_radius(12.0)
+                .with_shadow(true)
                 .with_body(GameBody::static_solid()),
                 Element::rectangle(
                     313,
@@ -879,6 +891,7 @@ impl Project {
                     Transform::new(980.0, 300.0, 220.0, 32.0),
                 )
                 .with_corner_radius(12.0)
+                .with_shadow(true)
                 .with_body(GameBody::static_solid()),
                 Element::rectangle(
                     320,
@@ -887,6 +900,7 @@ impl Project {
                     Transform::new(80.0, 590.0, 44.0, 50.0),
                 )
                 .with_corner_radius(14.0)
+                .with_shadow(true)
                 .with_body(GameBody::player()),
                 Element::rectangle(
                     321,
@@ -895,6 +909,7 @@ impl Project {
                     Transform::new(700.0, 340.0, 44.0, 44.0),
                 )
                 .with_corner_radius(10.0)
+                .with_shadow(true)
                 .with_body(GameBody {
                     restitution: 0.15,
                     ..GameBody::new()
