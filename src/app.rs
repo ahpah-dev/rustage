@@ -1321,12 +1321,19 @@ impl RustageApp {
 
                         ui.add_space(6.0);
 
-                        // Font size + line spacing in a row
-                        ui.horizontal(|ui| {
-                            changed |= drag_value(ui, "Size", font_size, 4.0..=300.0, 1.0);
-                            changed |=
-                                drag_value(ui, "Line", &mut style.line_spacing, 0.5..=3.0, 0.05);
-                        });
+                        // Font size and line spacing, one per row: drag_value rows span the
+                        // full available width (label left, value right-aligned), so two of
+                        // them cannot share a single horizontal row — the first would consume
+                        // all the width and push the second past the panel edge, which makes
+                        // the side panel ratchet wider every frame.
+                        changed |= drag_value(ui, "Font size", font_size, 4.0..=300.0, 1.0);
+                        changed |= drag_value(
+                            ui,
+                            "Line spacing",
+                            &mut style.line_spacing,
+                            0.5..=3.0,
+                            0.05,
+                        );
 
                         ui.add_space(4.0);
 
