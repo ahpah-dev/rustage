@@ -120,11 +120,22 @@ fn draw_element(painter: &Painter, view: CanvasView, element: &Element, transfor
     let color = color32(element.color, transform.opacity);
     match &element.kind {
         ElementKind::Rectangle => {
-            painter.add(Shape::convex_polygon(
-                view.corners(transform),
-                color,
-                Stroke::NONE,
-            ));
+            let radius = element
+                .corner_radius
+                .min(transform.width.abs().min(transform.height.abs()) * 0.5);
+            if radius > 0.5 {
+                painter.add(Shape::convex_polygon(
+                    rounded_rect_points(view, transform, radius.max(0.0)),
+                    color,
+                    Stroke::NONE,
+                ));
+            } else {
+                painter.add(Shape::convex_polygon(
+                    view.corners(transform),
+                    color,
+                    Stroke::NONE,
+                ));
+            }
         }
         ElementKind::Ellipse => {
             let points = (0..48)
@@ -182,6 +193,35 @@ fn draw_element(painter: &Painter, view: CanvasView, element: &Element, transfor
             painter.add(Shape::Text(text_shape));
         }
     }
+}
+
+/// Outline points for a rounded rectangle in world space, ready for the
+/// canvas view. Corners are approximated with quarter-circle arcs.
+fn rounded_rect_points(view: CanvasView, transform: &Transform, radius: f32) -> Vec<Pos2> {
+    let w = transform.width.max(0.0);
+    let h = transform.height.max(0.0);
+    let r = radius.min(w.min(h) * 0.5).max(0.0);
+    let segments = 6;
+    let mut points = Vec::with_capacity(4 * (segments + 1));
+    // Corner centers in local space, with the arc start angle for each.
+    let corners = [
+        (w - r, r, -std::f32::consts::FRAC_PI_2), // top-right
+        (w - r, h - r, 0.0),                      // bottom-right
+        (r, h - r, std::f32::consts::FRAC_PI_2),  // bottom-left
+        (r, r, std::f32::consts::PI),             // top-left
+    ];
+    for (cx, cy, start) in corners {
+        for step in 0..=segments {
+            let angle = start + (step as f32 / segments as f32) * std::f32::consts::FRAC_PI_2;
+            let local = ModelVec2 {
+                x: cx + r * angle.cos(),
+                y: cy + r * angle.sin(),
+            };
+            let world = transform.local_to_world(local);
+            points.push(view.point(world.x, world.y));
+        }
+    }
+    points
 }
 
 fn rotate(vector: EguiVec2, angle: f32) -> EguiVec2 {

@@ -84,7 +84,7 @@ pub fn render_slide(
 
     for element in &slide.elements {
         let transform = sample_transform(element, time);
-        let kind = draw_kind(&element.kind);
+        let kind = draw_kind(&element.kind, element.corner_radius);
         draw_element(
             &mut image,
             logical_width,
@@ -118,7 +118,7 @@ pub fn render_world(
             &mut image,
             logical_width,
             logical_height,
-            draw_kind(&body.element.kind),
+            draw_kind(&body.element.kind, body.element.corner_radius),
             Rgba::from(body.element.color),
             Geometry::from(&body.transform),
         );
@@ -126,9 +126,11 @@ pub fn render_world(
     Ok(image)
 }
 
-fn draw_kind(kind: &ElementKind) -> DrawKind<'_> {
+fn draw_kind(kind: &ElementKind, corner_radius: f32) -> DrawKind<'_> {
     match kind {
-        ElementKind::Rectangle => DrawKind::Rectangle,
+        ElementKind::Rectangle => DrawKind::Rectangle {
+            corner_radius: f64::from(corner_radius),
+        },
         ElementKind::Ellipse => DrawKind::Ellipse,
         ElementKind::Text {
             text,
@@ -186,7 +188,9 @@ impl From<&Transform> for Geometry {
 
 #[derive(Clone, Copy, Debug)]
 enum DrawKind<'a> {
-    Rectangle,
+    Rectangle {
+        corner_radius: f64,
+    },
     Ellipse,
     Text {
         text: &'a str,
@@ -433,11 +437,21 @@ fn draw_element(
             let logical_x = (f64::from(output_x) + 0.5) / scale_x;
             let (local_x, local_y) = geometry.world_to_local(logical_x, logical_y);
             let covered = match kind {
-                DrawKind::Rectangle => {
-                    local_x >= 0.0
-                        && local_x <= geometry.width
-                        && local_y >= 0.0
-                        && local_y <= geometry.height
+                DrawKind::Rectangle { corner_radius } => {
+                    if corner_radius > 0.0 {
+                        rounded_rect_contains(
+                            local_x,
+                            local_y,
+                            geometry.width,
+                            geometry.height,
+                            corner_radius,
+                        )
+                    } else {
+                        local_x >= 0.0
+                            && local_x <= geometry.width
+                            && local_y >= 0.0
+                            && local_y <= geometry.height
+                    }
                 }
                 DrawKind::Ellipse => {
                     let nx = (local_x - geometry.width * 0.5) / (geometry.width * 0.5);
@@ -456,6 +470,33 @@ fn draw_element(
             }
         }
     }
+}
+
+/// Exact coverage test for a rounded rectangle: the point must lie within the
+/// outer bounds and within `radius` of the inner rectangle shrunk by `radius`.
+fn rounded_rect_contains(x: f64, y: f64, w: f64, h: f64, radius: f64) -> bool {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x > w || y > h {
+        return false;
+    }
+    let r = radius.min(w.min(h) * 0.5);
+    if r <= 0.0 {
+        return true;
+    }
+    let dx = if x < r {
+        r - x
+    } else if x > w - r {
+        x - (w - r)
+    } else {
+        0.0
+    };
+    let dy = if y < r {
+        r - y
+    } else if y > h - r {
+        y - (h - r)
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy <= r * r
 }
 
 fn bounds(corners: [(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
@@ -805,7 +846,7 @@ mod tests {
             &mut image,
             2.0,
             2.0,
-            DrawKind::Rectangle,
+            DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             geometry(0.0, 0.0, 1.0, 1.0),
         );
@@ -821,7 +862,7 @@ mod tests {
             &mut blended,
             1.0,
             1.0,
-            DrawKind::Rectangle,
+            DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             translucent,
         );
@@ -834,18 +875,32 @@ mod tests {
         let before = image.clone();
         let mut transparent = geometry(0.0, 0.0, 2.0, 2.0);
         transparent.opacity = 0.0;
-        draw_element(&mut image, 2.0, 2.0, DrawKind::Rectangle, RED, transparent);
         draw_element(
             &mut image,
             2.0,
             2.0,
-            DrawKind::Rectangle,
+            DrawKind::Rectangle { corner_radius: 0.0 },
+            RED,
+            transparent,
+        );
+        draw_element(
+            &mut image,
+            2.0,
+            2.0,
+            DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             geometry(0.0, 0.0, 0.0, 2.0),
         );
         let mut non_finite = geometry(0.0, 0.0, 2.0, 2.0);
         non_finite.rotation = f64::NAN;
-        draw_element(&mut image, 2.0, 2.0, DrawKind::Rectangle, RED, non_finite);
+        draw_element(
+            &mut image,
+            2.0,
+            2.0,
+            DrawKind::Rectangle { corner_radius: 0.0 },
+            RED,
+            non_finite,
+        );
         assert_eq!(image, before);
     }
 
@@ -891,7 +946,7 @@ mod tests {
             &mut image,
             2.0,
             2.0,
-            DrawKind::Rectangle,
+            DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             geometry(100.0, 100.0, 2.0, 2.0),
         );
@@ -899,7 +954,7 @@ mod tests {
             &mut image,
             2.0,
             2.0,
-            DrawKind::Rectangle,
+            DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             geometry(f64::INFINITY, 0.0, 2.0, 2.0),
         );
