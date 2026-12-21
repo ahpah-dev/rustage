@@ -123,6 +123,7 @@ impl RustageApp {
         source_path: Option<PathBuf>,
         cc: &eframe::CreationContext<'_>,
     ) -> Self {
+        theme::load_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         Self::with_source(project, source_path)
     }
@@ -621,47 +622,44 @@ impl RustageApp {
     fn toolbar(&mut self, ui: &mut Ui) {
         let mut requested_mode = None;
         ui.horizontal(|ui| {
-            let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+            let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
             let painter = ui.painter_at(logo_rect);
             // Glossy logo tile: accent base, lighter top gloss, soft glow.
             painter.rect_filled(
                 logo_rect.expand(3.0),
-                CornerRadius::same(13),
+                CornerRadius::same(11),
                 theme::accent().linear_multiply(0.18),
             );
-            painter.rect_filled(logo_rect, CornerRadius::same(10), theme::accent());
+            painter.rect_filled(logo_rect, CornerRadius::same(8), theme::accent());
             let gloss = Rect::from_min_size(
                 logo_rect.min + Vec2::new(2.0, 2.0),
                 Vec2::new(logo_rect.width() - 4.0, logo_rect.height() * 0.42),
             );
-            painter.rect_filled(gloss, CornerRadius::same(8), Color32::from_white_alpha(38));
+            painter.rect_filled(gloss, CornerRadius::same(6), Color32::from_white_alpha(38));
             painter.text(
                 logo_rect.center(),
                 Align2::CENTER_CENTER,
                 "R",
-                FontId::proportional(21.0),
-                theme::APP_BG,
+                theme::bold_font(17.0),
+                Color32::WHITE,
             );
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("RUSTAGE")
-                            .size(18.0)
-                            .strong()
+                            .font(theme::bold_font(14.0))
                             .color(theme::TEXT),
                     );
                     ui.label(
                         RichText::new(env!("CARGO_PKG_VERSION"))
-                            .size(9.0)
-                            .strong()
+                            .font(theme::bold_font(9.0))
                             .color(theme::accent()),
                     );
                 });
                 ui.label(
                     RichText::new("PRESENTATION STUDIO")
-                        .size(9.0)
-                        .strong()
+                        .font(theme::bold_font(8.0))
                         .color(theme::MUTED),
                 );
             });
@@ -708,17 +706,11 @@ impl RustageApp {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(8.0);
-                for (mode, label, tooltip) in [
-                    (Mode::Play, "Play", "Play the selected slide (F6)"),
-                    (Mode::Present, "Present", "Present full-screen (F5)"),
-                    (Mode::Editor, "Editor", "Return to the editor (Esc)"),
-                ] {
-                    if theme::mode_button(ui, label, self.mode == mode)
-                        .on_hover_text(tooltip)
-                        .clicked()
-                    {
-                        requested_mode = Some(mode);
-                    }
+                let modes = [Mode::Editor, Mode::Present, Mode::Play];
+                let selected = modes.iter().position(|m| *m == self.mode).unwrap_or(0);
+                if let Some(index) = theme::segmented(ui, &["Editor", "Present", "Play"], selected)
+                {
+                    requested_mode = Some(modes[index]);
                 }
                 if self.mode == Mode::Play
                     && theme::action_button(ui, "Reset")
@@ -1181,6 +1173,7 @@ impl RustageApp {
                 color,
                 transform,
                 corner_radius: 0.0,
+                shadow: false,
                 keyframes: Vec::new(),
                 body: None,
             });
@@ -1488,6 +1481,9 @@ impl RustageApp {
                         );
 
                         ui.add_space(4.0);
+                    }
+                    if matches!(&element.kind, ElementKind::Rectangle | ElementKind::Ellipse) {
+                        changed |= ui.checkbox(&mut element.shadow, "Drop shadow").changed();
                     }
                     if matches!(&element.kind, ElementKind::Rectangle) {
                         let max_radius = (element
@@ -2089,8 +2085,17 @@ impl RustageApp {
             return;
         }
 
+        // Animated aurora backdrop, painted first so the glass panels float
+        // above it. Keep repainting while it is enabled so it stays alive.
+        if theme::aurora_enabled() && !theme::settings().light_mode {
+            let t = ui.input(|i| i.time) as f32;
+            let rect = ui.max_rect();
+            theme::paint_aurora(&ui.painter_at(rect), rect, t);
+            ui.ctx().request_repaint();
+        }
+
         egui::Panel::top("toolbar")
-            .exact_size(64.0)
+            .exact_size(54.0)
             .frame(theme::toolbar_frame())
             .show(ui, |ui| self.toolbar(ui));
         if self.mode == Mode::Editor {
@@ -2244,6 +2249,27 @@ impl RustageApp {
                             self.theme_settings.light_mode = light;
                             theme::update_settings(|s| s.light_mode = light);
                             theme::apply(ui.ctx());
+                            ui.ctx().request_repaint();
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let mut aurora = theme::settings().aurora;
+                        if ui
+                            .checkbox(&mut aurora, "Animated aurora background")
+                            .changed()
+                        {
+                            self.theme_settings.aurora = aurora;
+                            theme::update_settings(|s| s.aurora = aurora);
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut glass = theme::settings().glass;
+                        if ui.checkbox(&mut glass, "Glass panels").changed() {
+                            self.theme_settings.glass = glass;
+                            theme::update_settings(|s| s.glass = glass);
                             ui.ctx().request_repaint();
                         }
                     });
@@ -2557,22 +2583,16 @@ fn paint_canvas_backdrop(painter: &egui::Painter, rect: Rect, show_grid: bool) {
     if !show_grid {
         return;
     }
+    // Figma-style dot grid instead of lines.
     let painter = painter.with_clip_rect(rect);
-    let step = 32.0;
-    let mut x = rect.left() + step;
-    while x < rect.right() {
-        painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            Stroke::new(1.0, theme::GRID),
-        );
-        x += step;
-    }
+    let step = 28.0;
     let mut y = rect.top() + step;
     while y < rect.bottom() {
-        painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            Stroke::new(1.0, theme::GRID),
-        );
+        let mut x = rect.left() + step;
+        while x < rect.right() {
+            painter.circle_filled(Pos2::new(x, y), 1.1, theme::GRID);
+            x += step;
+        }
         y += step;
     }
 }

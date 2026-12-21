@@ -123,22 +123,24 @@ fn draw_element(painter: &Painter, view: CanvasView, element: &Element, transfor
             let radius = element
                 .corner_radius
                 .min(transform.width.abs().min(transform.height.abs()) * 0.5);
-            if radius > 0.5 {
-                painter.add(Shape::convex_polygon(
-                    rounded_rect_points(view, transform, radius.max(0.0)),
-                    color,
-                    Stroke::NONE,
-                ));
+            let points = if radius > 0.5 {
+                rounded_rect_points(view, transform, radius.max(0.0))
             } else {
+                view.corners(transform)
+            };
+            if element.shadow {
+                let offset = EguiVec2::new(4.0, 6.0) * view.scale;
+                let shadow: Vec<Pos2> = points.iter().map(|p| *p + offset).collect();
                 painter.add(Shape::convex_polygon(
-                    view.corners(transform),
-                    color,
+                    shadow,
+                    Color32::from_black_alpha(70),
                     Stroke::NONE,
                 ));
             }
+            painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
         }
         ElementKind::Ellipse => {
-            let points = (0..48)
+            let points: Vec<Pos2> = (0..48)
                 .map(|index| {
                     let angle = index as f32 / 48.0 * std::f32::consts::TAU;
                     let local = ModelVec2 {
@@ -149,6 +151,15 @@ fn draw_element(painter: &Painter, view: CanvasView, element: &Element, transfor
                     view.point(world.x, world.y)
                 })
                 .collect();
+            if element.shadow {
+                let offset = EguiVec2::new(4.0, 6.0) * view.scale;
+                let shadow: Vec<Pos2> = points.iter().map(|p| *p + offset).collect();
+                painter.add(Shape::convex_polygon(
+                    shadow,
+                    Color32::from_black_alpha(70),
+                    Stroke::NONE,
+                ));
+            }
             painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
         }
         ElementKind::Text {
@@ -237,9 +248,17 @@ fn draw_selection(painter: &Painter, view: CanvasView, transform: &Transform) {
     if let Some(first) = points.first().copied() {
         points.push(first);
     }
-    let color = Color32::from_rgb(255, 205, 70);
+    let color = crate::theme::accent();
+    // Neon glow: wide translucent strokes under a crisp core line.
+    for (width, alpha) in [(9.0, 22u8), (5.0, 45), (2.5, 90)] {
+        painter.add(Shape::line(
+            points.clone(),
+            Stroke::new(width, crate::theme::with_alpha(color, alpha)),
+        ));
+    }
     painter.add(Shape::line(points, Stroke::new(1.5, color)));
     for point in view.corners(transform) {
+        painter.circle_filled(point, 6.0, crate::theme::with_alpha(color, 45));
         painter.circle_filled(point, 3.0, color);
     }
 }

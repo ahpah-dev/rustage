@@ -5,20 +5,22 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const APP_BG: Color32 = Color32::from_rgb(8, 12, 18);
-pub const PANEL_BG: Color32 = Color32::from_rgb(14, 20, 29);
-pub const SURFACE: Color32 = Color32::from_rgb(21, 29, 41);
-pub const SURFACE_HOVER: Color32 = Color32::from_rgb(30, 41, 56);
-pub const SURFACE_ACTIVE: Color32 = Color32::from_rgb(35, 50, 65);
-pub const INPUT_BG: Color32 = Color32::from_rgb(10, 15, 23);
-pub const BORDER: Color32 = Color32::from_rgb(42, 55, 71);
-pub const GRID: Color32 = Color32::from_rgb(17, 25, 35);
-pub const TEXT: Color32 = Color32::from_rgb(226, 232, 240);
-pub const MUTED: Color32 = Color32::from_rgb(139, 152, 171);
+// Professional neutral-dark palette (Linear/Raycast-style): near-black
+// neutral surfaces, hairline borders, one accent used sparingly.
+pub const APP_BG: Color32 = Color32::from_rgb(9, 9, 11);
+pub const PANEL_BG: Color32 = Color32::from_rgb(15, 15, 18);
+pub const SURFACE: Color32 = Color32::from_rgb(23, 23, 28);
+pub const SURFACE_HOVER: Color32 = Color32::from_rgb(32, 32, 39);
+pub const SURFACE_ACTIVE: Color32 = Color32::from_rgb(41, 41, 50);
+pub const INPUT_BG: Color32 = Color32::from_rgb(11, 11, 14);
+pub const BORDER: Color32 = Color32::from_rgb(39, 39, 46);
+pub const GRID: Color32 = Color32::from_rgb(30, 30, 36);
+pub const TEXT: Color32 = Color32::from_rgb(237, 237, 240);
+pub const MUTED: Color32 = Color32::from_rgb(142, 142, 154);
 pub const PURPLE: Color32 = Color32::from_rgb(167, 139, 250);
 pub const WARNING: Color32 = Color32::from_rgb(251, 191, 36);
 pub const DANGER: Color32 = Color32::from_rgb(251, 113, 133);
-pub const CANVAS_BG: Color32 = Color32::from_rgb(6, 9, 14);
+pub const CANVAS_BG: Color32 = Color32::from_rgb(7, 7, 9);
 
 // ---------------------------------------------------------------------------
 // Accent colors
@@ -257,6 +259,16 @@ pub struct ThemeSettings {
     pub density: Density,
     pub ui_scale: f32,
     pub light_mode: bool,
+    /// Animated aurora gradient backdrop behind the glass panels (opt-in).
+    #[serde(default)]
+    pub aurora: bool,
+    /// Translucent glass panel fills that let the aurora bleed through.
+    #[serde(default = "default_true")]
+    pub glass: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ThemeSettings {
@@ -267,6 +279,8 @@ impl Default for ThemeSettings {
             density: Density::Comfortable,
             ui_scale: 1.0,
             light_mode: false,
+            aurora: false,
+            glass: true,
         }
     }
 }
@@ -277,6 +291,8 @@ static ACTIVE_SETTINGS: std::sync::RwLock<ThemeSettings> = std::sync::RwLock::ne
     density: Density::Comfortable,
     ui_scale: 1.0,
     light_mode: false,
+    aurora: false,
+    glass: true,
 });
 
 pub fn settings() -> ThemeSettings {
@@ -310,6 +326,154 @@ pub fn selected_fill() -> Color32 {
 
 pub fn corner_radius() -> u8 {
     settings().corner_style.radius()
+}
+
+pub fn aurora_enabled() -> bool {
+    settings().aurora
+}
+
+/// Font family name for semi-bold UI text.
+pub const BOLD_FAMILY: &str = "ui-bold";
+
+/// Loads professional system fonts (Segoe UI / Consolas on Windows) over
+/// egui's defaults, keeping the defaults as glyph fallbacks. Missing files
+/// are skipped silently so other platforms keep the default fonts.
+pub fn load_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_owned());
+    let dir = format!("{windir}\\Fonts");
+    let mut load = |name: &str, file: &str| -> bool {
+        match std::fs::read(format!("{dir}\\{file}")) {
+            Ok(bytes) => {
+                fonts
+                    .font_data
+                    .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    let has_ui = load("segoeui", "segoeui.ttf");
+    let has_bold = load("segoeui-bold", "segoeuib.ttf");
+    let has_mono = load("consolas", "consola.ttf");
+    if has_ui {
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "segoeui".to_owned());
+    }
+    if has_mono {
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "consolas".to_owned());
+    }
+    let mut bold = Vec::new();
+    if has_bold {
+        bold.push("segoeui-bold".to_owned());
+    }
+    if has_ui {
+        bold.push("segoeui".to_owned());
+    }
+    if let Some(defaults) = fonts.families.get(&egui::FontFamily::Proportional) {
+        for family in defaults {
+            if !bold.contains(family) {
+                bold.push(family.clone());
+            }
+        }
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(BOLD_FAMILY.into()), bold);
+    ctx.set_fonts(fonts);
+}
+
+/// FontId using the semi-bold UI family.
+pub fn bold_font(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(BOLD_FAMILY.into()))
+}
+
+pub fn glass_enabled() -> bool {
+    settings().glass
+}
+
+/// Wraps a color with reduced alpha when glass panels are enabled.
+fn glass_fill(base: Color32, alpha: u8) -> Color32 {
+    if glass_enabled() {
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
+    } else {
+        base
+    }
+}
+
+/// Color of the animated aurora backdrop at normalized position (nx, ny)
+/// and time `t` (seconds). A dark base with three slowly orbiting colored
+/// blobs: the active accent, violet, and blue.
+fn aurora_color(nx: f32, ny: f32, t: f32) -> Color32 {
+    let accent = accent();
+    let blobs = [
+        // (color, orbit speed x, orbit speed y, phase x, phase y, radius x, radius y, strength)
+        (accent, 0.23, 0.17, 0.0, 0.0, 0.38, 0.30, 0.85),
+        (PURPLE, 0.19, 0.13, 2.0, 1.0, 0.40, 0.28, 0.70),
+        (
+            Color32::from_rgb(56, 130, 246),
+            0.11,
+            0.21,
+            4.0,
+            3.0,
+            0.42,
+            0.35,
+            0.60,
+        ),
+    ];
+    let mut r = 10.0f32;
+    let mut g = 14.0f32;
+    let mut b = 32.0f32;
+    for (color, sx, sy, px, py, rx, ry, strength) in blobs {
+        let cx = 0.5 + rx * (t * sx + px).sin();
+        let cy = 0.5 + ry * (t * sy + py).cos();
+        let dx = (nx - cx) * 1.7;
+        let dy = ny - cy;
+        let d2 = dx * dx + dy * dy;
+        let intensity = strength * (-d2 * 3.5).exp();
+        r += color.r() as f32 * intensity;
+        g += color.g() as f32 * intensity;
+        b += color.b() as f32 * intensity;
+    }
+    // Vignette: darken the edges for depth.
+    let edge = ((nx - 0.5) * (nx - 0.5) + (ny - 0.5) * (ny - 0.5)) * 1.2;
+    let vignette = (1.0 - edge).clamp(0.45, 1.0);
+    Color32::from_rgb(
+        (r * vignette).clamp(0.0, 255.0) as u8,
+        (g * vignette).clamp(0.0, 255.0) as u8,
+        (b * vignette).clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Paints the animated aurora backdrop over `rect`. Uses a grid of solid
+/// cells whose colors follow a smooth function, so adjacent cells blend
+/// seamlessly at this contrast level.
+pub fn paint_aurora(painter: &egui::Painter, rect: egui::Rect, t: f32) {
+    const COLS: usize = 48;
+    const ROWS: usize = 28;
+    let cell = rect.size() / egui::vec2(COLS as f32, ROWS as f32);
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            let nx = (col as f32 + 0.5) / COLS as f32;
+            let ny = (row as f32 + 0.5) / ROWS as f32;
+            let color = aurora_color(nx, ny, t);
+            let min = rect.min + egui::vec2(col as f32 * cell.x, row as f32 * cell.y);
+            let cell_rect = egui::Rect::from_min_size(min, cell).expand(0.6);
+            painter.rect_filled(cell_rect, CornerRadius::ZERO, color);
+        }
+    }
+}
+
+/// Color with replaced alpha, for glow layers.
+pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
 // ---------------------------------------------------------------------------
@@ -427,9 +591,10 @@ pub fn apply(ctx: &egui::Context) {
         Stroke::new(1.0, p.text),
         cr,
     );
+    // Ghost buttons: transparent until hover, hairline border (professional).
     style.visuals.widgets.inactive = widget_visuals(
-        p.surface,
-        p.surface,
+        Color32::TRANSPARENT,
+        Color32::TRANSPARENT,
         Stroke::new(1.0, p.border),
         Stroke::new(1.0, p.text),
         cr,
@@ -475,27 +640,25 @@ pub fn apply(ctx: &egui::Context) {
     let scale = s.ui_scale;
     style
         .text_styles
-        .insert(TextStyle::Small, FontId::proportional(12.0 * scale));
+        .insert(TextStyle::Small, FontId::proportional(11.0 * scale));
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::proportional(14.0 * scale));
+        .insert(TextStyle::Body, FontId::proportional(13.0 * scale));
     style
         .text_styles
-        .insert(TextStyle::Button, FontId::proportional(14.0 * scale));
+        .insert(TextStyle::Button, FontId::proportional(12.5 * scale));
     style
         .text_styles
-        .insert(TextStyle::Heading, FontId::proportional(20.0 * scale));
+        .insert(TextStyle::Heading, bold_font(19.0 * scale));
     style
         .text_styles
-        .insert(TextStyle::Monospace, FontId::monospace(13.0 * scale));
-    style.text_styles.insert(
-        TextStyle::Name("Section".into()),
-        FontId::proportional(11.0 * scale),
-    );
-    style.text_styles.insert(
-        TextStyle::Name("Heading2".into()),
-        FontId::proportional(16.0 * scale),
-    );
+        .insert(TextStyle::Monospace, FontId::monospace(12.0 * scale));
+    style
+        .text_styles
+        .insert(TextStyle::Name("Section".into()), bold_font(10.0 * scale));
+    style
+        .text_styles
+        .insert(TextStyle::Name("Heading2".into()), bold_font(15.0 * scale));
     style.text_styles.insert(
         TextStyle::Name("Heading3".into()),
         FontId::proportional(18.0 * scale),
@@ -530,8 +693,8 @@ pub fn panel_frame() -> Frame {
     let p = palette(s.light_mode);
     let (h, v) = s.density.panel_margin();
     Frame::new()
-        .fill(p.panel_bg)
-        .stroke(Stroke::new(1.0, p.border))
+        .fill(glass_fill(p.panel_bg, 205))
+        .stroke(Stroke::new(1.0, glass_fill(p.border, 200)))
         .inner_margin(Margin::symmetric(h, v))
 }
 
@@ -540,8 +703,8 @@ pub fn toolbar_frame() -> Frame {
     let p = palette(s.light_mode);
     let (h, v) = s.density.panel_margin();
     Frame::new()
-        .fill(p.panel_bg)
-        .stroke(Stroke::new(1.0, p.border))
+        .fill(glass_fill(p.panel_bg, 222))
+        .stroke(Stroke::new(1.0, glass_fill(p.border, 200)))
         .inner_margin(Margin::symmetric(h + 2, v))
 }
 
@@ -557,7 +720,7 @@ pub fn surface_frame() -> Frame {
     let s = settings();
     let p = palette(s.light_mode);
     Frame::new()
-        .fill(p.surface)
+        .fill(glass_fill(p.surface, 242))
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(CornerRadius::same(s.corner_style.radius()))
         .inner_margin(Margin::same(10))
@@ -575,17 +738,16 @@ fn muted_color() -> Color32 {
     palette(settings().light_mode).muted
 }
 
+/// Tracked uppercase micro-label for panel sections (professional style).
 pub fn section_label(text: &str) -> RichText {
-    RichText::new(text)
-        .text_style(TextStyle::Name("Section".into()))
-        .strong()
+    RichText::new(text.to_uppercase())
+        .font(bold_font(10.0))
         .color(muted_color())
 }
 
 pub fn heading(text: &str) -> RichText {
     RichText::new(text)
-        .text_style(TextStyle::Name("Heading2".into()))
-        .strong()
+        .font(bold_font(15.0))
         .color(text_color())
 }
 
@@ -594,7 +756,48 @@ pub fn muted(text: impl Into<String>) -> RichText {
 }
 
 pub fn badge(text: &str) -> RichText {
-    RichText::new(text).size(10.0).strong().color(accent())
+    RichText::new(text).font(bold_font(9.0)).color(accent())
+}
+
+/// Segmented control for mutually exclusive modes (macOS-style).
+pub fn segmented(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    let s = settings();
+    let p = palette(s.light_mode);
+    let mut clicked = None;
+    egui::Frame::new()
+        .fill(p.input_bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (index, label) in labels.iter().enumerate() {
+                    let sel = index == selected;
+                    let response = ui.add(
+                        egui::Button::new(
+                            RichText::new(*label).font(bold_font(11.5)).color(if sel {
+                                p.text
+                            } else {
+                                p.muted
+                            }),
+                        )
+                        .fill(if sel {
+                            p.surface_active
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::new(62.0, 26.0))
+                        .corner_radius(CornerRadius::same(6)),
+                    );
+                    if response.clicked() {
+                        clicked = Some(index);
+                    }
+                }
+            });
+        });
+    clicked
 }
 
 // ---------------------------------------------------------------------------
@@ -621,18 +824,17 @@ pub fn small_button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
 
 pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
     let s = settings();
-    let p = palette(s.light_mode);
     let h = s.density.button_height() + 2.0;
     ui.add(
-        egui::Button::new(RichText::new(label).strong().color(if s.light_mode {
-            Color32::WHITE
-        } else {
-            p.app_bg
-        }))
+        egui::Button::new(
+            RichText::new(label)
+                .font(bold_font(12.5))
+                .color(Color32::WHITE),
+        )
         .fill(accent())
-        .stroke(Stroke::new(1.0, accent()))
+        .stroke(Stroke::NONE)
         .min_size(Vec2::new(0.0, h))
-        .corner_radius(CornerRadius::same(corner_radius() + 1)),
+        .corner_radius(CornerRadius::same(20)),
     )
 }
 

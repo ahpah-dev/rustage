@@ -92,6 +92,7 @@ pub fn render_slide(
             kind,
             Rgba::from(element.color),
             Geometry::from(&transform),
+            element.shadow,
         );
     }
     Ok(image)
@@ -121,6 +122,7 @@ pub fn render_world(
             draw_kind(&body.element.kind, body.element.corner_radius),
             Rgba::from(body.element.color),
             Geometry::from(&body.transform),
+            body.element.shadow,
         );
     }
     Ok(image)
@@ -365,6 +367,9 @@ fn text_metrics(text: &str, font_size: f64, line_spacing: f64) -> Option<TextMet
     })
 }
 
+const SHADOW_OFFSET_X: f64 = 6.0;
+const SHADOW_OFFSET_Y: f64 = 8.0;
+
 fn draw_element(
     image: &mut RgbImage,
     logical_width: f64,
@@ -372,6 +377,7 @@ fn draw_element(
     kind: DrawKind<'_>,
     color: Rgba,
     transform: Geometry,
+    shadow: bool,
 ) {
     if !logical_width.is_finite()
         || !logical_height.is_finite()
@@ -419,9 +425,19 @@ fn draw_element(
         geometry.local_to_world(bound_width, bound_height),
         geometry.local_to_world(0.0, bound_height),
     ];
-    let Some((min_x, max_x, min_y, max_y)) = bounds(corners) else {
+    let Some((mut min_x, mut max_x, mut min_y, mut max_y)) = bounds(corners) else {
         return;
     };
+    // Drop shadows apply to shape elements only, and extend the dirty
+    // rectangle so the offset shadow is not clipped.
+    let shape_shadow = shadow && !matches!(kind, DrawKind::Text { .. });
+    if shape_shadow {
+        min_x -= SHADOW_OFFSET_X;
+        max_x += SHADOW_OFFSET_X;
+        min_y -= SHADOW_OFFSET_Y;
+        max_y += SHADOW_OFFSET_Y;
+    }
+
     let scale_x = image.width() as f64 / logical_width;
     let scale_y = image.height() as f64 / logical_height;
     let Some((start_x, end_x)) = output_range(min_x, max_x, scale_x, image.width()) else {
@@ -431,41 +447,46 @@ fn draw_element(
         return;
     };
 
+    let covers = |lx: f64, ly: f64| -> bool {
+        match kind {
+            DrawKind::Rectangle { corner_radius } => {
+                if corner_radius > 0.0 {
+                    rounded_rect_contains(lx, ly, geometry.width, geometry.height, corner_radius)
+                } else {
+                    lx >= 0.0 && lx <= geometry.width && ly >= 0.0 && ly <= geometry.height
+                }
+            }
+            DrawKind::Ellipse => {
+                let nx = (lx - geometry.width * 0.5) / (geometry.width * 0.5);
+                let ny = (ly - geometry.height * 0.5) / (geometry.height * 0.5);
+                nx * nx + ny * ny <= 1.0
+            }
+            DrawKind::Text { text, .. } => metrics.is_some_and(|m| text_pixel(text, m, lx, ly)),
+        }
+    };
+
     for output_y in start_y..end_y {
         let logical_y = (f64::from(output_y) + 0.5) / scale_y;
         for output_x in start_x..end_x {
             let logical_x = (f64::from(output_x) + 0.5) / scale_x;
+            if shape_shadow {
+                let (sx, sy) = geometry
+                    .world_to_local(logical_x - SHADOW_OFFSET_X, logical_y - SHADOW_OFFSET_Y);
+                if covers(sx, sy) {
+                    blend_pixel(
+                        image.get_pixel_mut(output_x, output_y),
+                        Rgba {
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                            a: 255,
+                        },
+                        0.30 * alpha,
+                    );
+                }
+            }
             let (local_x, local_y) = geometry.world_to_local(logical_x, logical_y);
-            let covered = match kind {
-                DrawKind::Rectangle { corner_radius } => {
-                    if corner_radius > 0.0 {
-                        rounded_rect_contains(
-                            local_x,
-                            local_y,
-                            geometry.width,
-                            geometry.height,
-                            corner_radius,
-                        )
-                    } else {
-                        local_x >= 0.0
-                            && local_x <= geometry.width
-                            && local_y >= 0.0
-                            && local_y <= geometry.height
-                    }
-                }
-                DrawKind::Ellipse => {
-                    let nx = (local_x - geometry.width * 0.5) / (geometry.width * 0.5);
-                    let ny = (local_y - geometry.height * 0.5) / (geometry.height * 0.5);
-                    nx * nx + ny * ny <= 1.0
-                }
-                DrawKind::Text { text, .. } => {
-                    let Some(metrics) = metrics else {
-                        continue;
-                    };
-                    text_pixel(text, metrics, local_x, local_y)
-                }
-            };
-            if covered {
+            if covers(local_x, local_y) {
                 blend_pixel(image.get_pixel_mut(output_x, output_y), color, alpha);
             }
         }
@@ -849,6 +870,7 @@ mod tests {
             DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             geometry(0.0, 0.0, 1.0, 1.0),
+            false,
         );
         assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0]);
         assert_eq!(image.get_pixel(1, 1).0, [255, 0, 0]);
@@ -865,6 +887,7 @@ mod tests {
             DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             translucent,
+            false,
         );
         assert_eq!(blended.get_pixel(0, 0).0, [128, 0, 128]);
     }
@@ -882,6 +905,7 @@ mod tests {
             DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             transparent,
+            false,
         );
         draw_element(
             &mut image,
@@ -890,6 +914,7 @@ mod tests {
             DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             geometry(0.0, 0.0, 0.0, 2.0),
+            false,
         );
         let mut non_finite = geometry(0.0, 0.0, 2.0, 2.0);
         non_finite.rotation = f64::NAN;
@@ -900,6 +925,7 @@ mod tests {
             DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             non_finite,
+            false,
         );
         assert_eq!(image, before);
     }
@@ -914,6 +940,7 @@ mod tests {
             DrawKind::Ellipse,
             RED,
             geometry(0.0, 0.0, 5.0, 5.0),
+            false,
         );
         assert_eq!(image.get_pixel(2, 2).0, [255, 0, 0]);
         assert_eq!(image.get_pixel(0, 0).0, [0, 0, 255]);
@@ -949,6 +976,7 @@ mod tests {
             DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             geometry(100.0, 100.0, 2.0, 2.0),
+            false,
         );
         draw_element(
             &mut image,
@@ -957,6 +985,7 @@ mod tests {
             DrawKind::Rectangle { corner_radius: 0.0 },
             RED,
             geometry(f64::INFINITY, 0.0, 2.0, 2.0),
+            false,
         );
         assert_eq!(image, before);
         assert_eq!(output_range(-10.0, -1.0, 1.0, 2), None);
@@ -1007,6 +1036,7 @@ mod tests {
             },
             RED,
             geometry(0.0, 0.0, 5.0, 7.0),
+            false,
         );
         assert_eq!(image.get_pixel(1, 0).0, [255, 0, 0]);
         assert_eq!(image.get_pixel(0, 0).0, [0, 0, 255]);
